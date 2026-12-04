@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <string>
 #include <vector>
 
+#include <dune/common/classname.hh>
 #include <dune/common/indices.hh>
 #include <dune/common/test/testsuite.hh>
 
@@ -52,45 +54,201 @@ Experimental::FaceOrientations<dim> orientationsFromIds (GeometryType type, cons
 }
 
 
-// Test the 1d Lobatto and kernel functions
-void testLobatto1d (TestSuite& testSuite)
+// Independent reference values of the Legendre polynomials and their first three
+// derivatives, computed in long double by the classical recurrences
+struct LegendreReference
 {
-  using Poly = Impl::LobattoPolynomials<double>;
-  TestSuite t("lobatto1d");
+  std::vector<long double> P, dP, d2P, d3P;
 
-  // Without quadruple precision (HAVE_QUADMATH), the evaluation of the high order kernel
-  // polynomials from their monomial coefficients suffers from cancellation. The accuracy
-  // then decreases to about 1e-9 for k >= 17, which is amplified by finite differences.
-  const unsigned int maxOrderFD = 16;
-
-  for (unsigned int k = 2; k <= Poly::maxOrder; ++k)
+  LegendreReference (unsigned int nMax, long double s)
+    : P(nMax+1), dP(nMax+1), d2P(nMax+1), d3P(nMax+1)
   {
-    auto l = [&](double y) { return Poly::lobatto<0>(k,y)[0]; };
-    t.check(almostEqual(l(0.0), 0.0), "l_k(0) == 0");
-    t.check(almostEqual(l(1.0), 0.0), "l_k(1) == 0");
+    P[0] = 1; dP[0] = d2P[0] = d3P[0] = 0;
+    if (nMax >= 1) { P[1] = s; dP[1] = 1; d2P[1] = d3P[1] = 0; }
+    for (unsigned int n = 1; n < nMax; ++n) {
+      P[n+1] = ((2*n+1)*s*P[n] - n*P[n-1]) / (n+1);
+      dP[n+1] = dP[n-1] + (2*n+1)*P[n];
+      d2P[n+1] = d2P[n-1] + (2*n+1)*dP[n];
+      d3P[n+1] = d3P[n-1] + (2*n+1)*d2P[n];
+    }
+  }
+};
 
-    for (const auto& qp : QuadratureRules<double,1>::rule(GeometryTypes::line, 4))
-    {
-      const double y = qp.position()[0];
-      // l_k(y) = l_0(y) l_1(y) phi_{k-2}(2y-1)
-      t.check(almostEqual(l(y), (1-y)*y*Poly::kernel<0>(k-2,2*y-1)[0]), "l_k == l_0 l_1 phi_{k-2}");
-      // (anti-)symmetry
-      t.check(almostEqual(l(y), (k % 2 == 0 ? 1 : -1) * l(1-y), 1e-8), "l_k symmetry") << "k=" << k << " y=" << y << ": " << l(y) << " vs " << l(1-y);
-      // derivatives by finite differences
-      if (k > maxOrderFD)
-        continue;
-      const double h = 1e-6;
-      auto lk = Poly::lobatto<2>(k,y);
-      t.check(almostEqual(lk[1], (l(y+h)-l(y-h))/(2*h), 1e-6), "l_k' by FD") << "k=" << k << " y=" << y << ": " << lk[1] << " vs " << (l(y+h)-l(y-h))/(2*h);
-      t.check(almostEqual(lk[2], (Poly::lobatto<1>(k,y+h)[1] - Poly::lobatto<1>(k,y-h)[1])/(2*h), 1e-5), "l_k'' by FD") << "k=" << k << " y=" << y << ": " << lk[2];
-      auto pk = Poly::kernel<2>(k-2,y);
-      t.check(almostEqual(pk[1], (Poly::kernel<0>(k-2,y+h)[0]-Poly::kernel<0>(k-2,y-h)[0])/(2*h), 1e-6), "phi_k' by FD") << "k=" << k << " y=" << y << ": " << pk[1];
-      t.check(almostEqual(pk[2], (Poly::kernel<1>(k-2,y+h)[1]-Poly::kernel<1>(k-2,y-h)[1])/(2*h), 1e-5), "phi_k'' by FD") << "k=" << k << " y=" << y << ": " << pk[2];
+long double binomialReference (int n, int k)
+{
+  long double r = 1;
+  for (int i = 1; i <= k; ++i)
+    r = r * (n-k+i) / i;
+  return r;
+}
+
+// |x - ref| <= factor * eps * scale with the machine precision eps of R
+template<class R>
+bool closeTo (R x, long double ref, long double scale, long double factor)
+{
+  using std::abs;
+  const long double eps = std::numeric_limits<R>::epsilon();
+  return abs((long double)(x) - ref) <= factor * eps * scale;
+}
+
+// Test the Jacobi recurrences
+template<class R>
+void testJacobi (TestSuite& testSuite)
+{
+  using Poly = Impl::LobattoPolynomials<R>;
+  TestSuite t(std::string("jacobi<") + Dune::className<R>() + ">");
+
+  const unsigned int nMax = 20;
+  const std::vector<std::array<int,2>> parameters{{0,0}, {1,1}, {2,2}, {1,0}, {0,1}, {3,1}, {7,1}, {12,1}};
+  std::vector<std::array<R,3>> P(nMax+1), Q(nMax);
+  std::vector<R> J(nMax+1);
+
+  for (auto [a,b] : parameters) {
+    // end point values and the leading coefficient
+    Poly::template evaluateJacobi<0>(nMax, a, b, R(1), P);
+    for (unsigned int n = 0; n <= nMax; ++n)
+      t.check(closeTo(P[n][0], binomialReference(n+a,n), binomialReference(n+a,n), 8*(n+1)), "P_n(1)") << "a=" << a << " b=" << b << " n=" << n;
+    Poly::template evaluateJacobi<0>(nMax, a, b, R(-1), P);
+    for (unsigned int n = 0; n <= nMax; ++n)
+      t.check(closeTo(P[n][0], (n%2 ? -1 : 1)*binomialReference(n+b,n), binomialReference(n+b,n), 8*(n+1)), "P_n(-1)") << "a=" << a << " b=" << b << " n=" << n << ": " << P[n][0] << " vs " << (n%2 ? -1 : 1)*binomialReference(n+b,n);
+    Poly::evaluateScaledJacobi(nMax, a, b, R(1), R(0), J);
+    for (unsigned int n = 0; n <= nMax; ++n) {
+      const long double lead = binomialReference(2*n+a+b,n) / std::pow(2.0L,n);
+      t.check(closeTo(J[n], lead, lead, 8*(n+1)), "J_n(1,0) leading coefficient") << "a=" << a << " b=" << b << " n=" << n;
+    }
+
+    for (R s : {R(-1), R(-0.9), R(-0.3), R(0), R(0.1), R(0.77), R(1)}) {
+      // derivatives: d/ds P_n^{(a,b)} = (n+a+b+1)/2 P_{n-1}^{(a+1,b+1)}
+      Poly::template evaluateJacobi<2>(nMax, a, b, s, P);
+      Poly::template evaluateJacobi<1>(nMax-1, a+1, b+1, s, Q);
+      for (unsigned int n = 1; n <= nMax; ++n) {
+        const long double c = (n+a+b+1)/2.0L;
+        const long double scale = c * binomialReference(n-1+std::max(a,b)+1, n-1);
+        t.check(closeTo(P[n][1], c*Q[n-1][0], scale, 16*(n+1)), "P_n'") << "a=" << a << " b=" << b << " n=" << n << " s=" << s;
+        t.check(closeTo(P[n][2], c*Q[n-1][1], scale*n*(n+a+b+2), 16*(n+1)), "P_n''") << "a=" << a << " b=" << b << " n=" << n << " s=" << s;
+      }
+
+      // homogeneity of the scaled polynomials
+      for (R tt : {R(1), R(0.5), R(0.125)}) {
+        Poly::evaluateScaledJacobi(nMax, a, b, R(s*tt), tt, J);
+        long double tn = 1;
+        for (unsigned int n = 0; n <= nMax; ++n, tn *= tt) {
+          const long double scale = tn * binomialReference(n+std::max(a,b),n);
+          t.check(closeTo(J[n], tn*(long double)(P[n][0]), scale, 16*(n+1)), "J_n(st,t) = t^n P_n(s)") << "a=" << a << " b=" << b << " n=" << n << " s=" << s << " t=" << tt;
+        }
+      }
     }
   }
 
-  // reference values, see generate.py
-  auto phi01 = [](unsigned int k, double y) { return Poly::kernel<0>(k,2*y-1)[0]; };
+  testSuite.subTest(t);
+}
+
+// Test the 1d Lobatto and kernel functions against independent reference formulas
+template<class R>
+void testLobatto1d (TestSuite& testSuite)
+{
+  using Poly = Impl::LobattoPolynomials<R>;
+  TestSuite t(std::string("lobatto1d<") + Dune::className<R>() + ">");
+
+  const unsigned int pMax = 30;   // beyond the order supported by the local bases
+  std::vector<std::array<R,3>> l(pMax+1), lr(pMax+1), phi(pMax-1);
+
+  // evaluation points: end points, points close to the end points and to the center,
+  // and the zeros (Gauss-Lobatto) and stationary points (Gauss) of l_k
+  std::vector<long double> points{0, 1, 0.5L, 1e-9L, 1-1e-9L, 1e-4L, 1-1e-4L, 0.5L+1e-7L, 0.1L, 0.3L, 0.71L};
+  for (int n = 2; n <= 16; ++n) {
+    for (auto qt : {QuadratureType::GaussLobatto, QuadratureType::GaussLegendre}) {
+      const auto& rule = QuadratureRules<double,1>::rule(GeometryTypes::line, 2*n-3, qt);
+      for (const auto& qp : rule)
+        points.push_back(qp.position()[0]);
+    }
+  }
+
+  // accuracy of the points themselves (double) limits the precision near zeros
+  using std::sqrt;
+  const long double epsPoint = std::max<long double>(std::numeric_limits<R>::epsilon(), std::numeric_limits<double>::epsilon());
+  const long double pointFactor = epsPoint / std::numeric_limits<R>::epsilon();
+
+  for (long double y : points) {
+    const R yR = R(y);
+    const long double yy = (long double)(yR);
+    const long double s = 2*yy - 1;
+    LegendreReference ref(pMax, s);
+
+    Poly::template evaluate<2>(pMax, yR, l);
+    Poly::template evaluate<2>(pMax, R(1) - yR, lr);
+    Poly::template evaluateKernel<2>(pMax-2, R(s), phi);
+
+    // vertex functions
+    t.check(l[0][0] == R(1) - yR && l[0][1] == R(-1) && l[0][2] == R(0), "l_0");
+    t.check(l[1][0] == yR && l[1][1] == R(1) && l[1][2] == R(0), "l_1");
+
+    for (unsigned int k = 2; k <= pMax; ++k) {
+      const long double c = sqrt(2.0L*(2*k-1));
+      const long double f = 16*k*pointFactor;
+
+      // l_k = (P_k - P_{k-2}) / c,  l_k' = c P_{k-1},  l_k'' = 2c P_{k-1}'
+      t.check(closeTo(l[k][0], (ref.P[k] - ref.P[k-2]) / c, 1, f), "l_k") << "k=" << k << " y=" << y << ": " << l[k][0] << " vs " << (ref.P[k] - ref.P[k-2]) / c;
+      t.check(closeTo(l[k][1], c*ref.P[k-1], c, f), "l_k'") << "k=" << k << " y=" << y << ": " << l[k][1] << " vs " << c*ref.P[k-1];
+      t.check(closeTo(l[k][2], 2*c*ref.dP[k-1], c*k*k, f), "l_k''") << "k=" << k << " y=" << y << ": " << l[k][2] << " vs " << 2*c*ref.dP[k-1];
+
+      // reflection: l_k^{(j)}(1-y) = (-1)^{k+j} l_k^{(j)}(y)
+      for (int j = 0; j <= 2; ++j) {
+        const R sign = (k+j) % 2 ? R(-1) : R(1);
+        const long double scale = j == 0 ? 1 : (j == 1 ? c : c*k*k);
+        t.check(closeTo(lr[k][j], (long double)(sign*l[k][j]), scale, 2*f), "l_k reflection") << "k=" << k << " j=" << j << " y=" << y;
+      }
+
+      // kernel phi_{k-2} = -2c P_{k-1}' / ((k-1)k) and its derivatives w.r.t. s
+      const unsigned int r = k-2;
+      const long double cr = -2*c / ((r+1)*(r+2));
+      const long double scale = c;
+      t.check(closeTo(phi[r][0], cr*ref.dP[r+1], scale, f), "phi_r") << "r=" << r << " s=" << s << ": " << phi[r][0] << " vs " << cr*ref.dP[r+1];
+      t.check(closeTo(phi[r][1], cr*ref.d2P[r+1], scale*k*k, f), "phi_r'") << "r=" << r << " s=" << s;
+      t.check(closeTo(phi[r][2], cr*ref.d3P[r+1], scale*k*k*k*k, f), "phi_r''") << "r=" << r << " s=" << s;
+
+      // product rule l_k = w phi_{k-2}(2y-1) with w = y(1-y)
+      const long double w = yy*(1-yy);
+      const long double dl = (1-2*yy)*phi[r][0] + 2*w*phi[r][1];
+      const long double d2l = -2*phi[r][0] + 4*(1-2*yy)*phi[r][1] + 4*w*phi[r][2];
+      t.check(closeTo(l[k][1], dl, c, 4*f), "l_k' by product rule") << "k=" << k << " y=" << y;
+      t.check(closeTo(l[k][2], d2l, c*k*k, 4*f), "l_k'' by product rule") << "k=" << k << " y=" << y;
+    }
+  }
+
+  // exact zeros and derivatives at the end points
+  Poly::template evaluate<2>(pMax, R(0), l);
+  Poly::template evaluate<2>(pMax, R(1), lr);
+  for (unsigned int k = 2; k <= pMax; ++k) {
+    const long double c = sqrt(2.0L*(2*k-1));
+    t.check(l[k][0] == R(0) && lr[k][0] == R(0), "l_k(0) == l_k(1) == 0") << "k=" << k;
+    t.check(closeTo(lr[k][1], c, c, 4*k), "l_k'(1)") << "k=" << k;
+    t.check(closeTo(l[k][1], (k%2 ? c : -c), c, 4*k), "l_k'(0)") << "k=" << k;
+    t.check(closeTo(lr[k][2], c*(k-1)*k, c*k*k, 8*k), "l_k''(1)") << "k=" << k;
+    t.check(closeTo(l[k][2], (k%2 ? -1 : 1)*c*(k-1)*k, c*k*k, 8*k), "l_k''(0)") << "k=" << k;
+  }
+
+  // small maximal indices
+  std::vector<std::array<R,2>> l1(2, {R(-7),R(-7)});
+  Poly::template evaluate<1>(0, R(0.25), l1);
+  t.check(l1[0][0] == R(0.75) && l1[0][1] == R(-1) && l1[1][0] == R(-7), "evaluate p=0");
+  Poly::template evaluate<1>(1, R(0.25), l1);
+  t.check(l1[1][0] == R(0.25) && l1[1][1] == R(1), "evaluate p=1");
+
+  testSuite.subTest(t);
+}
+
+// Reference values computed with sympy (from the monomial representation)
+void testLobatto1dValues (TestSuite& testSuite)
+{
+  using Poly = Impl::LobattoPolynomials<double>;
+  TestSuite t("lobatto1d values");
+
+  auto phi01 = [](unsigned int k, double y) {
+    std::vector<std::array<double,1>> phi(k+1);
+    Poly::evaluateKernel<0>(k, 2*y-1, phi);
+    return phi[k][0];
+  };
   t.check(almostEqual(phi01(2,0.25), -0.233853586673371, 1e-12), "phi_2(0.25)");
   t.check(almostEqual(phi01(2,0.5),   0.935414346693485, 1e-12), "phi_2(0.5)");
   t.check(almostEqual(phi01(3,0.25), -0.662912607362388, 1e-12), "phi_3(0.25)");
@@ -100,7 +258,11 @@ void testLobatto1d (TestSuite& testSuite)
   t.check(almostEqual(phi01(6,0.25), -0.386454636520979, 1e-12), "phi_6(0.25)");
   t.check(almostEqual(phi01(6,0.5),   0.427908248050911, 1e-12), "phi_6(0.5)");
 
-  auto l = [](unsigned int k, double y) { return Poly::lobatto<2>(k,y); };
+  auto l = [](unsigned int k, double y) {
+    std::vector<std::array<double,3>> l(k+1);
+    Poly::evaluate<2>(k, y, l);
+    return l[k];
+  };
   t.check(almostEqual(l(2,0.25)[0], -0.459279326771846, 1e-12), "l_2(0.25)");
   t.check(almostEqual(l(2,0.5)[0],  -0.612372435695794, 1e-12), "l_2(0.5)");
   t.check(almostEqual(l(3,0.25)[0],  0.296463530640786, 1e-12), "l_3(0.25)");
@@ -348,7 +510,13 @@ int main (int argc, char** argv)
 {
   TestSuite testSuite;
 
-  testLobatto1d(testSuite);
+  testJacobi<float>(testSuite);
+  testJacobi<double>(testSuite);
+  testJacobi<long double>(testSuite);
+  testLobatto1d<float>(testSuite);
+  testLobatto1d<double>(testSuite);
+  testLobatto1d<long double>(testSuite);
+  testLobatto1dValues(testSuite);
 
   testAll<LobattoCubeLocalFiniteElement<double,double,1>>(testSuite, 10, 1);
   testAll<LobattoSimplexLocalFiniteElement<double,double,1>>(testSuite, 10, 1);

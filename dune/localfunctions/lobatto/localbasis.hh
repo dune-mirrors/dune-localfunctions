@@ -146,21 +146,56 @@ namespace Impl {
     return r;
   }
 
-  // Chain rule for `f(s(x))` with an affine function `s` with gradient `a`. The values
-  // `f[k]` are the derivatives of `f` at `s(x)`.
+  // Negation
+  template<class R, int dim, int d>
+  LobattoJet<R,dim,d> operator- (const LobattoJet<R,dim,d>& a)
+  {
+    LobattoJet<R,dim,d> r = a;
+    r.v = -r.v;
+    if constexpr(d >= 1) r.g *= R(-1);
+    if constexpr(d >= 2) r.h *= R(-1);
+    return r;
+  }
+
+  // Product of the jet `J` with `f(s(x))` for an affine function `s` with gradient `a`.
+  // The values `f[k]` are the derivatives of `f` at `s(x)`.
   template<int d, class R, int dim>
-  LobattoJet<R,dim,d> lobattoCompose (const std::array<R,d+1>& f, const FieldVector<R,dim>& a)
+  LobattoJet<R,dim,d> lobattoMultiply (const LobattoJet<R,dim,d>& J, const std::array<R,d+1>& f,
+                                       const FieldVector<R,dim>& a)
   {
     LobattoJet<R,dim,d> r;
-    r.v = f[0];
+    r.v = J.v * f[0];
     if constexpr(d >= 1) {
       for (int i = 0; i < dim; ++i)
-        r.g[i] = f[1] * a[i];
+        r.g[i] = f[0] * J.g[i] + J.v * f[1] * a[i];
     }
     if constexpr(d >= 2) {
       for (int i = 0; i < dim; ++i)
         for (int j = 0; j < dim; ++j)
-          r.h[i][j] = f[2] * a[i] * a[j];
+          r.h[i][j] = f[0] * J.h[i][j] + J.v * f[2] * a[i] * a[j]
+                    + f[1] * (J.g[i] * a[j] + a[i] * J.g[j]);
+    }
+    return r;
+  }
+
+  // Product of the jet `J` with `f(x_k)`. The values `f[l]` are the derivatives of `f` at `x_k`.
+  // (The axis is selected arithmetically, without indexed writes, so the jets can stay in registers.)
+  template<int d, class R, int dim>
+  LobattoJet<R,dim,d> lobattoMultiplyAxis (const LobattoJet<R,dim,d>& J, const std::array<R,d+1>& f, int k)
+  {
+    LobattoJet<R,dim,d> r;
+    r.v = J.v * f[0];
+    if constexpr(d >= 1) {
+      for (int i = 0; i < dim; ++i)
+        r.g[i] = f[0] * J.g[i] + (i == k ? J.v * f[1] : R(0));
+    }
+    if constexpr(d >= 2) {
+      for (int i = 0; i < dim; ++i)
+        for (int j = 0; j < dim; ++j)
+          r.h[i][j] = f[0] * J.h[i][j]
+                    + (j == k ? f[1] * J.g[i] : R(0))
+                    + (i == k ? f[1] * J.g[j] : R(0))
+                    + (i == k && j == k ? J.v * f[2] : R(0));
     }
     return r;
   }
@@ -211,7 +246,8 @@ namespace Impl {
           for (int k = 0; k < m; ++k) {
             p[k] = (c == 0 && cube) ? orders(0,0,k) : orders(i,c,0);
             if (p[k] < 1 || p[k] > pMax)
-              DUNE_THROW(Dune::RangeError, "Lobatto order " << p[k] << " not in the supported range 1,...," << pMax);
+              DUNE_THROW(Dune::RangeError, "Lobatto local basis: order " << p[k] << " of sub-entity (" << i
+                << "," << c << ") not in the supported range 1,...," << pMax);
             maxOrder = std::max(maxOrder, p[k]);
           }
 
@@ -370,6 +406,7 @@ namespace Impl {
             V[j] = (unsigned char)(re.subEntity(i,c,abc[j],dim));
         }
       }
+      updateDirections();
     }
 
     //! Number of shape functions
@@ -458,111 +495,158 @@ namespace Impl {
         evaluateSimplex<d>(x, sink);
     }
 
-    static FieldVector<R,dim> unitVector (int k, R scale = R(1))
+    // Decode the free directions of all sub-entities from their ordered vertices
+    void updateDirections ()
     {
-      FieldVector<R,dim> a(R(0));
-      a[k] = scale;
-      return a;
+      kernelMax_.fill(-1);
+      for (std::size_t e = 0; e < data_->entities.size(); ++e) {
+        const auto& entity = data_->entities[e];
+        const auto& V = vertices_[e];
+        for (int j = 1; j <= entity.dim; ++j) {
+          auto& dir = directions_[e][j-1];
+          if constexpr(cube) {
+            // axis and orientation of the edge V_0 -> V_j
+            const int k = std::countr_zero((unsigned int)(V[j] ^ V[0]));
+            dir.index = (unsigned char)(k);
+            dir.flip = (V[0] >> k) & 1;
+          }
+          else {
+            // pair of vertices (u,v) with u < v, such that lambda_{V_j} - lambda_{V_0} = +-(lambda_v - lambda_u)
+            const int u = std::min(V[0], V[j]), v = std::max(V[0], V[j]);
+            dir.index = (unsigned char)(pairIndex(u,v));
+            dir.flip = V[0] > V[j];
+            kernelMax_[dir.index] = std::max(kernelMax_[dir.index], int(entity.maxIndex[j-1]) - 1);
+          }
+        }
+      }
     }
 
+    // Index of the pair of vertices (u,v) with u < v
+    static constexpr int pairIndex (int u, int v)
+    {
+      return u*(2*dim+1-u)/2 + (v-u-1);
+    }
+
+    // Evaluate the shape functions on cubes
+    //
+    // The Lobatto functions are evaluated once per coordinate direction. For an edge
+    // V_0 -> V_j in the negative direction of axis k, the reflection symmetry
+    // l_n(1-x_k) = (-1)^n l_n(x_k), n >= 2, is used.
     template<int d, class Sink>
     void evaluateCube (const typename Traits::DomainType& x, Sink& sink) const
     {
       const unsigned int p = data_->maxOrder;
 
-      // Lobatto functions l_n(y) at y = x_k and y = 1-x_k
-      std::array<std::array<std::array<std::array<R,d+1>, Poly::maxOrder+1>, 2>, dim> lk;
-      for (int k = 0; k < dim; ++k) {
-        for (unsigned int n = 0; n <= p; ++n) {
-          lk[k][0][n] = Poly::template lobatto<d>(n, R(x[k]));
-          lk[k][1][n] = Poly::template lobatto<d>(n, R(1) - R(x[k]));
-        }
-      }
+      // Lobatto functions l_n(x_k) and their derivatives
+      std::array<std::array<std::array<R,d+1>, Poly::maxOrder+1>, dim> lk;
+      for (int k = 0; k < dim; ++k)
+        Poly::template evaluate<d>(p, R(x[k]), lk[k]);
 
-      std::array<std::array<Jet<d>, Poly::maxOrder+1>, 3> U;
       for (std::size_t e = 0; e < data_->entities.size(); ++e) {
         const auto& entity = data_->entities[e];
-        const auto& V = vertices_[e];
+        const auto& dirs = directions_[e];
+        const unsigned int V0 = vertices_[e][0];
         const int m = entity.dim;
 
-        // free directions: axis and orientation of the edge V_0 -> V_j
-        unsigned int freeAxes = 0;
-        for (int j = 1; j <= m; ++j) {
-          const unsigned int delta = V[j] ^ V[0];
-          const int k = std::countr_zero(delta);
-          const int flip = (V[0] >> k) & 1;
-          freeAxes |= delta;
-          const auto a = unitVector(k, flip ? R(-1) : R(1));
-          for (unsigned int n = 2; n <= entity.maxIndex[j-1]; ++n)
-            U[j-1][n] = lobattoCompose<d>(lk[k][flip][n], a);
-        }
-
         // blending function in the fixed directions
+        unsigned int freeAxes = 0;
+        for (int j = 0; j < m; ++j)
+          freeAxes |= 1u << dirs[j].index;
         auto blend = Jet<d>::one();
         for (int k = 0; k < dim; ++k)
           if (!((freeAxes >> k) & 1))
-            blend = blend * lobattoCompose<d>(lk[k][0][(V[0] >> k) & 1], unitVector(k));
+            blend = lobattoMultiplyAxis<d>(blend, lk[k][(V0 >> k) & 1], k);
 
         for (unsigned int i = entity.offset; i < entity.offset + entity.size; ++i) {
           const auto& n = data_->multiIndices[i];
-          auto jet = blend;
+          bool negate = false;
           for (int j = 0; j < m; ++j)
-            jet = jet * U[j][n[j]];
+            negate ^= dirs[j].flip && (n[j] & 1);
+          auto jet = negate ? -blend : blend;
+          for (int j = 0; j < m; ++j)
+            jet = lobattoMultiplyAxis<d>(jet, lk[dirs[j].index][n[j]], dirs[j].index);
           sink(i, jet);
         }
       }
     }
 
+    // Evaluate the shape functions on simplices
+    //
+    // The kernel functions phi_r(lambda_v - lambda_u) are evaluated once per pair of
+    // vertices u < v. For lambda_u - lambda_v, the symmetry phi_r(-s) = (-1)^r phi_r(s)
+    // is used.
     template<int d, class Sink>
     void evaluateSimplex (const typename Traits::DomainType& x, Sink& sink) const
     {
-      // barycentric coordinates
-      std::array<Jet<d>, dim+1> lambda;
+      // barycentric coordinates and their gradients
+      std::array<R, dim+1> lambda;
       std::array<FieldVector<R,dim>, dim+1> gradLambda;
+      lambda[0] = R(1);
       gradLambda[0] = FieldVector<R,dim>(R(-1));
-      lambda[0].v = R(1);
       for (int k = 0; k < dim; ++k) {
-        gradLambda[k+1] = unitVector(k);
-        lambda[k+1].v = R(x[k]);
-        lambda[0].v -= R(x[k]);
-      }
-      if constexpr(d >= 1) {
-        for (int k = 0; k <= dim; ++k)
-          lambda[k].g = gradLambda[k];
+        lambda[k+1] = R(x[k]);
+        lambda[0] -= R(x[k]);
+        gradLambda[k+1] = R(0);
+        gradLambda[k+1][k] = R(1);
       }
 
-      std::array<std::array<Jet<d>, Poly::maxOrder+1>, 3> U;
+      // kernel functions for all pairs of vertices
+      std::array<std::array<std::array<R,d+1>, Poly::maxKernelOrder+1>, numPairs> phi;
+      std::array<FieldVector<R,dim>, numPairs> gradS;
+      for (int u = 0; u <= dim; ++u) {
+        for (int v = u+1; v <= dim; ++v) {
+          const int P = pairIndex(u,v);
+          if (kernelMax_[P] < 0)
+            continue;
+          Poly::template evaluateKernel<d>(kernelMax_[P], lambda[v] - lambda[u], phi[P]);
+          gradS[P] = gradLambda[v];
+          gradS[P] -= gradLambda[u];
+        }
+      }
+
       for (std::size_t e = 0; e < data_->entities.size(); ++e) {
         const auto& entity = data_->entities[e];
         const auto& V = vertices_[e];
+        const auto& dirs = directions_[e];
         const int m = entity.dim;
 
-        // kernel functions phi_{n-1}(lambda_{V_j} - lambda_{V_0})
-        for (int j = 1; j <= m; ++j) {
-          const R s = lambda[V[j]].v - lambda[V[0]].v;
-          auto a = gradLambda[V[j]];
-          a -= gradLambda[V[0]];
-          for (unsigned int n = 1; n <= entity.maxIndex[j-1]; ++n)
-            U[j-1][n] = lobattoCompose<d>(Poly::template kernel<d>(n-1, s), a);
-        }
-
         // blending function: product of the barycentric coordinates of the vertices
-        auto blend = lambda[V[0]];
-        for (int j = 1; j <= m; ++j)
-          blend = blend * lambda[V[j]];
+        auto blend = Jet<d>::one();
+        for (int j = 0; j <= m; ++j) {
+          std::array<R,d+1> f;
+          f[0] = lambda[V[j]];
+          if constexpr(d >= 1) f[1] = R(1);
+          if constexpr(d >= 2) f[2] = R(0);
+          blend = lobattoMultiply<d>(blend, f, gradLambda[V[j]]);
+        }
 
         for (unsigned int i = entity.offset; i < entity.offset + entity.size; ++i) {
           const auto& n = data_->multiIndices[i];
-          auto jet = blend;
+          bool negate = false;
           for (int j = 0; j < m; ++j)
-            jet = jet * U[j][n[j]];
+            negate ^= dirs[j].flip && ((n[j]-1) & 1);
+          auto jet = negate ? -blend : blend;
+          for (int j = 0; j < m; ++j)
+            jet = lobattoMultiply<d>(jet, phi[dirs[j].index][n[j]-1], gradS[dirs[j].index]);
           sink(i, jet);
         }
       }
     }
 
+    // A free direction of a sub-entity: the axis (cube) or pair of vertices (simplex),
+    // and whether it is reversed
+    struct Direction
+    {
+      unsigned char index = 0;
+      bool flip = false;
+    };
+
+    static constexpr int numPairs = dim*(dim+1)/2;
+
     std::shared_ptr<const Data> data_;
     std::array<std::array<unsigned char,4>, maxEntities> vertices_{};
+    std::array<std::array<Direction,3>, maxEntities> directions_{};
+    std::array<int, numPairs> kernelMax_{};   // maximal kernel index per pair of vertices (simplex)
   };
 
 }} // end namespace Dune::Impl
