@@ -21,10 +21,10 @@ namespace Dune {
 namespace Impl {
 
   //! Association of the Lobatto shape functions to sub-entities of the reference element
-  template<int dim, bool cube>
+  template<GeometryType::Id id>
   class LobattoLocalCoefficients
   {
-    using Data = LobattoShapeData<dim,cube>;
+    using Data = LobattoShapeData<id>;
 
   public:
     explicit LobattoLocalCoefficients (std::shared_ptr<const Data> data)
@@ -65,16 +65,19 @@ namespace Impl {
    *
    * \tparam D              Type used for domain coordinates
    * \tparam R              Type used for function values
-   * \tparam dim            Dimension of the reference element
-   * \tparam cube           Whether the reference element is a cube (or a simplex)
+   * \tparam id             Geometry type of the reference element (the line may be given as
+   *                        `simplex(1)` or `cube(1)`)
    * \tparam Interpolation  Policy that selects the local interpolation
    */
-  template<class D, class R, int dim, bool cube, class Interpolation = LobattoL2Interpolation>
+  template<class D, class R, GeometryType::Id id, class Interpolation = LobattoL2Interpolation>
   class LobattoLocalFiniteElement
   {
-    using Data = LobattoShapeData<dim,cube>;
-    using LB = LobattoLocalBasis<D,R,dim,cube>;
-    using LC = LobattoLocalCoefficients<dim,cube>;
+    static constexpr int dim = GeometryType(id).dim();
+    static constexpr GeometryType::Id canonicalId = lobattoGeometryId(id);
+
+    using Data = LobattoShapeData<canonicalId>;
+    using LB = LobattoLocalBasis<D,R,canonicalId>;
+    using LC = LobattoLocalCoefficients<canonicalId>;
     using LI = typename Interpolation::template LocalInterpolation<LB>;
 
   public:
@@ -164,7 +167,7 @@ namespace Impl {
  * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation or \ref LobattoH1SeminormInterpolation
  */
 template<class D, class R, int dim, class Interpolation = LobattoL2Interpolation>
-using LobattoCubeLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,dim,true,Interpolation>;
+using LobattoCubeLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,Impl::lobattoGeometryId(GeometryTypes::cube(dim)),Interpolation>;
 
 /**
  * \brief Hierarchic Lobatto finite element of arbitrary order on simplices
@@ -177,7 +180,7 @@ using LobattoCubeLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,dim,tr
  * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation or \ref LobattoH1SeminormInterpolation
  */
 template<class D, class R, int dim, class Interpolation = LobattoL2Interpolation>
-using LobattoSimplexLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,dim,false,Interpolation>;
+using LobattoSimplexLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,Impl::lobattoGeometryId(GeometryTypes::simplex(dim)),Interpolation>;
 
 } // end namespace Dune
 

@@ -41,8 +41,7 @@ namespace Impl {
   struct LobattoProjectionKey
   {
     LobattoProjection projection;
-    bool cube;                              // whether the sub-entity is a cube (or a simplex)
-    int dim;                                // dimension of the sub-entity
+    GeometryType::Id type;                  // canonical geometry type of the sub-entity
     std::array<unsigned int,3> orders;      // orders in the free directions of the sub-entity
     int quadratureOrder;
 
@@ -115,19 +114,23 @@ namespace Impl {
     }
   };
 
-  // Compute the projection data for a sub-entity of dimension m
-  template<class D, class R, int m, bool cube>
+  // Compute the projection data for a sub-entity with the canonical geometry type `id`
+  template<class D, class R, GeometryType::Id id>
   std::unique_ptr<const LobattoProjectionData<D,R>> lobattoComputeProjectionData (const LobattoProjectionKey& key)
   {
+    constexpr GeometryType type = id;
+    constexpr int m = type.dim();
+    assert(key.type == id);
+
     // the reference element of the sub-entity with its interior orders
     LobattoOrders<m> orders(1u);
-    if constexpr(cube) {
+    if constexpr(type.isCube()) {
       for (int k = 0; k < m; ++k)
         orders.setInterior(k, key.orders[k]);
     }
     else
       orders.set(0, 0, key.orders[0]);
-    using Basis = LobattoLocalBasis<D,R,m,cube>;
+    using Basis = LobattoLocalBasis<D,R,id>;
     const auto data = std::make_shared<const typename Basis::Data>(orders);
     const Basis basis(data, {});
     const auto& interior = data->entities.back();
@@ -139,7 +142,6 @@ namespace Impl {
     pd->size = n;
     std::vector<R> G(n*n, R(0));
 
-    const GeometryType type = cube ? GeometryTypes::cube(m) : GeometryTypes::simplex(m);
     const auto& rule = QuadratureRules<D,m>::rule(type, key.quadratureOrder);
     auto addPoint = [&](const FieldVector<D,m>& x) {
       std::array<D,3> s{};
@@ -222,17 +224,21 @@ namespace Impl {
   /**
    * \brief Hierarchical projection-based interpolation into the Lobatto shape functions
    *
-   * The interpolation is computed hierarchically, see Šolín et al., Section 3.1.1:
-   * the vertex coefficients are given by the function values at the vertices. Then,
-   * for each edge, face, and the element interior (in this order) the coefficients
-   * of the associated shape functions are obtained by a projection of the residual
-   * `r = f - f_h` onto these shape functions, where `f_h` is the interpolant computed so far.
+   * The interpolation is computed hierarchically: the vertex coefficients are given by
+   * the function values at the vertices. Then, for each edge, face, and the element
+   * interior (in this order) the coefficients of the associated shape functions are
+   * obtained by a projection of the residual `r = f - f_h` onto these shape functions,
+   * where `f_h` is the interpolant computed so far.
    *
    * - `LobattoProjection::L2`: L2 projection on the sub-entity.
    * - `LobattoProjection::H1Seminorm`: projection w.r.t. `int_S grad u . grad v`, with the
    *   gradient in the coordinates of the reference element of the sub-entity. The
    *   right-hand side is integrated by parts, so only function values of `f` are needed:
    *   `int_S grad r . grad psi = - int_S r Laplace(psi) + int_{boundary S} r d_nu psi`.
+   *   This is the projection-based interpolation of Šolín et al., Section 3.1, which uses
+   *   the H1 seminorm also on edges (instead of the H^{1/2}_{00} norm).
+   *
+   * The L2 projection is a variant of this scheme that is cheaper to set up.
    *
    * The projection on an edge or face only depends on the trace of `f` on it. The
    * quadrature points are placed with respect to the global orientation of the
@@ -251,7 +257,6 @@ namespace Impl {
   class LobattoLocalInterpolation
   {
     static constexpr int dim = LocalBasis::Traits::dimDomain;
-    static constexpr bool cube = LocalBasis::Data::isCube;
     using D = typename LocalBasis::Traits::DomainFieldType;
     using R = typename LocalBasis::Traits::RangeFieldType;
     using Domain = typename LocalBasis::Traits::DomainType;
@@ -366,9 +371,9 @@ namespace Impl {
       const ProjectionData* pd = slots_[e].load(std::memory_order_acquire);
       if (!pd) {
         const auto& entity = localBasis_.data().entities[e];
-        LobattoProjectionKey key{projection, cube, entity.dim, {}, 2*int(localBasis_.data().maxOrder)};
+        LobattoProjectionKey key{projection, entity.type, {}, 2*int(localBasis_.data().maxOrder)};
         for (int k = 0; k < entity.dim; ++k)
-          key.orders[k] = cube ? entity.maxIndex[k] : entity.maxIndex[0] + 1u;
+          key.orders[k] = entity.order[k];
         pd = &lobattoProjectionData<D,R>(key, [&] { return compute(key); });
         slots_[e].store(pd, std::memory_order_release);
       }
@@ -377,15 +382,14 @@ namespace Impl {
 
     static std::unique_ptr<const ProjectionData> compute (const LobattoProjectionKey& key)
     {
-      if (key.dim == 1)
-        return lobattoComputeProjectionData<D,R,1,cube>(key);
-      if constexpr(dim >= 2)
-        if (key.dim == 2)
-          return lobattoComputeProjectionData<D,R,2,cube>(key);
-      if constexpr(dim >= 3)
-        if (key.dim == 3)
-          return lobattoComputeProjectionData<D,R,3,cube>(key);
-      DUNE_THROW(NotImplemented, "Lobatto interpolation on sub-entities of dimension " << key.dim);
+      std::unique_ptr<const ProjectionData> pd;
+      lobattoForEachSubEntityType<LocalBasis::Data::type()>([&](auto subType) {
+        if (!pd && key.type == subType.value)
+          pd = lobattoComputeProjectionData<D,R,subType.value>(key);
+      });
+      if (!pd)
+        DUNE_THROW(NotImplemented, "Lobatto interpolation on sub-entities of type " << GeometryType(key.type));
+      return pd;
     }
 
     LocalBasis localBasis_;

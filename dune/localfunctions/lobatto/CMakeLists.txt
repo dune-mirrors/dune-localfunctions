@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: LicenseRef-GPL-2.0-only-with-DUNE-exception
 
 install(FILES
+  cubekernel.hh
+  jet.hh
   localbasis.hh
   localfiniteelement.hh
   localinterpolation.hh
   lobatto1d.hh
   orders.hh
+  orientation.hh
+  shapedata.hh
+  simplexkernel.hh
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dune/localfunctions/lobatto)
