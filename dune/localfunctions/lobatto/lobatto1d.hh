@@ -126,6 +126,128 @@ namespace Impl {
       }
     }
 
+    //! Number of partial derivatives of order `<= d` of a function of two variables `(u,w)`
+    static constexpr int numPartials (int d)
+    {
+      return (d+1)*(d+2)/2;
+    }
+
+    //! Partial derivatives of order `<= d` of a function of two variables `(u,w)`
+    /**
+     * The entries are ordered as `f, f_u, f_w, f_uu, f_uw, f_ww`.
+     **/
+    template<int d>
+    using Partials = std::array<R,numPartials(d)>;
+
+    /**
+     * \brief Evaluate `J_n(s,t) = t^n P_n^{(alpha,beta)}(s/t)` and its partial derivatives
+     *
+     * The partial derivatives of order `<= d` w.r.t. `(s,t)` are computed by differentiating
+     * the homogenized three-term recurrence. The argument `t = 0` is admissible.
+     *
+     * \param nMax  Maximal degree, `out[n]` is set to the \ref Partials of `J_n` for `n = 0,...,nMax`
+     */
+    template<int d, class Out>
+    static void evaluateScaledJacobiPartials (unsigned int nMax, int alpha, int beta, R s, R t, Out&& out)
+    {
+      scaledJacobiSweep<d>(nMax, s, t, [&](unsigned int n) { return jacobiCoefficients(n, alpha, beta); },
+                           [&](unsigned int n) -> auto& { return out[n]; });
+    }
+
+    /**
+     * \brief Evaluate the homogenized Lobatto functions `E_i(a,b)` and their partial derivatives
+     *
+     * `E_i(a,b) = -sqrt(2(2i-1))/(i-1) a b J_{i-2}^{(1,1)}(b-a, a+b)` for `i >= 2` is the
+     * homogeneous polynomial of degree `i` with `E_i(1-y,y) = l_i(y)`. On a simplex with
+     * barycentric coordinates `a,b` of two vertices it extends the Lobatto function `l_i`
+     * of the edge between these vertices.
+     *
+     * \param iMax  Maximal index, `out[i]` is set to the \ref Partials of `E_i` w.r.t. `(a,b)`
+     *              for `i = 2,...,iMax`
+     */
+    template<int d, class Out>
+    static void evaluateScaledLobatto (unsigned int iMax, R a, R b, Out&& out)
+    {
+      if (iMax < 2)
+        return;
+
+      // G_r = J_r^{(1,1)}(b-a, a+b), stored in out[r+2]
+      scaledJacobiSweep<d>(iMax-2, b-a, a+b, tabulatedCoefficients<1>(iMax-2),
+                           [&](unsigned int r) -> auto& { return out[r+2]; });
+
+      for (unsigned int i = 2; i <= iMax; ++i) {
+        auto& o = out[i];
+        const R C = -normalization(i) / R(i-1);
+        const R G = o[0];
+        if constexpr(d == 0)
+          o[0] = C*a*b*G;
+        else {
+          // partial derivatives of G w.r.t. (a,b), with s = b-a and t = a+b
+          const R Ga = o[2] - o[1], Gb = o[2] + o[1];
+          o[0] = C*a*b*G;
+          o[1] = C*b*(G + a*Ga);
+          o[2] = C*a*(G + b*Gb);
+          if constexpr(d >= 2) {
+            const R Gaa = o[3] - 2*o[4] + o[5];
+            const R Gab = o[5] - o[3];
+            const R Gbb = o[3] + 2*o[4] + o[5];
+            o[3] = C*b*(2*Ga + a*Gaa);
+            o[4] = C*(G + a*Ga + b*Gb + a*b*Gab);
+            o[5] = C*a*(2*Gb + b*Gbb);
+          }
+        }
+      }
+    }
+
+    /**
+     * \brief Evaluate the scaled integrated Jacobi polynomials `I_j^alpha(x,t)` and their partial derivatives
+     *
+     * For `j >= 1` and `alpha >= 1` the polynomial
+     *
+     *   `I_j^alpha(x,t) = x/j J_{j-1}^{(alpha-1,1)}(2x-t, t)`
+     *
+     * is homogeneous of degree `j` and equals `int_0^x t^{j-1} P_{j-1}^{(alpha,0)}(2u/t-1) du`
+     * for `t > 0`. In particular `d/dx I_j^alpha(x,t) = t^{j-1} P_{j-1}^{(alpha,0)}(2x/t-1)`.
+     *
+     * \param jMax  Maximal index, `out[j]` is set to the \ref Partials of `I_j^alpha` w.r.t. `(x,t)`
+     *              for `j = 1,...,jMax`
+     */
+    template<int d, class Out>
+    static void evaluateIntegratedJacobi (unsigned int jMax, int alpha, R x, R t, Out&& out)
+    {
+      assert(alpha >= 1);
+      if (jMax < 1)
+        return;
+
+      // G_r = J_r^{(alpha-1,1)}(2x-t, t), stored in out[r+1]
+      scaledJacobiSweep<d>(jMax-1, 2*x-t, t, integratedJacobiCoefficients(alpha-1, jMax-1),
+                           [&](unsigned int r) -> auto& { return out[r+1]; });
+
+      for (unsigned int j = 1; j <= jMax; ++j) {
+        auto& o = out[j];
+        const R G = o[0];
+        const R invj = R(1) / R(j);
+        const R xj = x * invj;
+        if constexpr(d == 0)
+          o[0] = xj*G;
+        else {
+          // partial derivatives of G w.r.t. (x,t), with s = 2x-t
+          const R Gx = 2*o[1], Gt = o[2] - o[1];
+          o[0] = xj*G;
+          o[1] = (G + x*Gx) * invj;
+          o[2] = xj*Gt;
+          if constexpr(d >= 2) {
+            const R Gxx = 4*o[3];
+            const R Gxt = 2*(o[4] - o[3]);
+            const R Gtt = o[3] - 2*o[4] + o[5];
+            o[3] = (2*Gx + x*Gxx) * invj;
+            o[4] = (Gt + x*Gxt) * invj;
+            o[5] = xj*Gtt;
+          }
+        }
+      }
+    }
+
     /**
      * \brief Evaluate the kernel functions `phi_r(s)` and their first `d` derivatives w.r.t. `s`
      *
@@ -217,6 +339,70 @@ namespace Impl {
       return [&t = table, tabulated](unsigned int n) {
         return tabulated ? t[n] : jacobiCoefficients(n, a, a);
       };
+    }
+
+    // Recurrence coefficients of P_n^{(a,1)}, tabulated for a <= 2 maxOrder and small n
+    static auto integratedJacobiCoefficients (int a, unsigned int nMax)
+    {
+      static constexpr int maxAlpha = 2*maxOrder;
+      static const auto table = []{
+        std::array<std::array<JacobiCoefficients,tableSize>,maxAlpha+1> t;
+        for (int alpha = 0; alpha <= maxAlpha; ++alpha) {
+          t[alpha][0] = {R(0), R(0), R(0)};
+          for (unsigned int n = 1; n < tableSize; ++n)
+            t[alpha][n] = jacobiCoefficients(n, alpha, 1);
+        }
+        return t;
+      }();
+      const bool tabulated = a <= maxAlpha && nMax < tableSize;
+      return [&t = table, a, tabulated](unsigned int n) {
+        return tabulated ? t[a][n] : jacobiCoefficients(n, a, 1);
+      };
+    }
+
+    // Homogenized three-term recurrence of the scaled Jacobi polynomials J_n(s,t) and its
+    // partial derivatives of order <= d w.r.t. (s,t), with the coefficients given by
+    // coeff(n), storing the Partials of J_n in at(n)
+    template<int d, class Coeff, class At>
+    static void scaledJacobiSweep (unsigned int nMax, R s, R t, Coeff&& coeff, At&& at)
+    {
+      static_assert(d >= 0 && d <= 2, "Only derivatives up to order 2 are implemented");
+      constexpr int np = numPartials(d);
+      Partials<d> pm2, pm1, pn;
+      for (int j = 0; j < np; ++j) {
+        pm2[j] = R(0);
+        pm1[j] = R(j == 0 ? 1 : 0);
+      }
+      {
+        auto&& o = at(0u);
+        for (int j = 0; j < np; ++j)
+          o[j] = pm1[j];
+      }
+
+      const R t2 = t*t;
+      for (unsigned int n = 1; n <= nMax; ++n) {
+        const JacobiCoefficients c = coeff(n);
+        // J_n = L J_{n-1} - Q J_{n-2}, with L = a s + b t and Q = c t^2
+        const R L = c.a*s + c.b*t;
+        const R Q = c.c*t2;
+        pn[0] = L*pm1[0] - Q*pm2[0];
+        if constexpr(d >= 1) {
+          const R Qt = 2*c.c*t;
+          pn[1] = c.a*pm1[0] + L*pm1[1] - Q*pm2[1];
+          pn[2] = c.b*pm1[0] + L*pm1[2] - Qt*pm2[0] - Q*pm2[2];
+          if constexpr(d >= 2) {
+            pn[3] = 2*c.a*pm1[1] + L*pm1[3] - Q*pm2[3];
+            pn[4] = c.a*pm1[2] + c.b*pm1[1] + L*pm1[4] - Qt*pm2[1] - Q*pm2[4];
+            pn[5] = 2*c.b*pm1[2] + L*pm1[5] - 2*c.c*pm2[0] - 2*Qt*pm2[2] - Q*pm2[5];
+          }
+        }
+        auto&& o = at(n);
+        for (int j = 0; j < np; ++j) {
+          o[j] = pn[j];
+          pm2[j] = pm1[j];
+          pm1[j] = pn[j];
+        }
+      }
     }
 
     // Three-term recurrence of the Jacobi polynomials and its first d derivatives, with

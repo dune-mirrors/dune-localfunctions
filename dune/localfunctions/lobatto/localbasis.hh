@@ -113,17 +113,24 @@ namespace Impl {
   struct LobattoEmpty {};
 
   // Value of a function together with its gradient (if d >= 1) and Hessian (if d >= 2)
+  //
+  // The jet is trivially default constructible and a default constructed jet is
+  // uninitialized, so that large tables of jets are cheap to declare.
   template<class R, int dim, int d>
   struct LobattoJet
   {
-    R v = R(0);
-    [[no_unique_address]] std::conditional_t<(d >= 1), FieldVector<R,dim>, LobattoEmpty> g{};
-    [[no_unique_address]] std::conditional_t<(d >= 2), FieldMatrix<R,dim,dim>, LobattoEmpty> h{};
+    R v;
+    [[no_unique_address]] std::conditional_t<(d >= 1), std::array<R,dim>, LobattoEmpty> g;
+    [[no_unique_address]] std::conditional_t<(d >= 2), std::array<std::array<R,dim>,dim>, LobattoEmpty> h;
 
     static LobattoJet one ()
     {
       LobattoJet j;
       j.v = R(1);
+      if constexpr(d >= 1) j.g.fill(R(0));
+      if constexpr(d >= 2)
+        for (auto& row : j.h)
+          row.fill(R(0));
       return j;
     }
   };
@@ -150,10 +157,40 @@ namespace Impl {
   template<class R, int dim, int d>
   LobattoJet<R,dim,d> operator- (const LobattoJet<R,dim,d>& a)
   {
-    LobattoJet<R,dim,d> r = a;
-    r.v = -r.v;
-    if constexpr(d >= 1) r.g *= R(-1);
-    if constexpr(d >= 2) r.h *= R(-1);
+    LobattoJet<R,dim,d> r;
+    r.v = -a.v;
+    if constexpr(d >= 1) {
+      for (int i = 0; i < dim; ++i)
+        r.g[i] = -a.g[i];
+    }
+    if constexpr(d >= 2) {
+      for (int i = 0; i < dim; ++i)
+        for (int j = 0; j < dim; ++j)
+          r.h[i][j] = -a.h[i][j];
+    }
+    return r;
+  }
+
+  // Jet of `f(u(x),w(x))` for affine functions `u` and `w` with gradients `gu` and `gw`.
+  // The values `f` are the partial derivatives of `f` at `(u(x),w(x))`, ordered as
+  // `f, f_u, f_w, f_uu, f_uw, f_ww`, see `LobattoPolynomials::Partials`. If `constW`,
+  // the function `w` is constant and `gw` is ignored.
+  template<int d, bool constW = false, class R, int dim, class Partials>
+  LobattoJet<R,dim,d> lobattoJetFromPartials (const Partials& f, const FieldVector<R,dim>& gu,
+                                              const FieldVector<R,dim>& gw)
+  {
+    LobattoJet<R,dim,d> r;
+    r.v = f[0];
+    if constexpr(d >= 1) {
+      for (int i = 0; i < dim; ++i)
+        r.g[i] = constW ? f[1] * gu[i] : f[1] * gu[i] + f[2] * gw[i];
+    }
+    if constexpr(d >= 2) {
+      for (int i = 0; i < dim; ++i)
+        for (int j = 0; j < dim; ++j)
+          r.h[i][j] = constW ? f[3] * gu[i] * gu[j]
+                             : f[3] * gu[i] * gu[j] + f[4] * (gu[i] * gw[j] + gw[i] * gu[j]) + f[5] * gw[i] * gw[j];
+    }
     return r;
   }
 
@@ -348,8 +385,25 @@ namespace Impl {
    *
    * - cube:    `prod_{fixed axes k} l_{v_k}(x_k) * prod_{j=1}^m l_{n_j}(xi_j(x))`,
    *            where `xi_j` is the coordinate along the edge `V_0 -> V_j`, `n_j >= 2`,
-   * - simplex: `prod_{j=0}^m lambda_{V_j} * prod_{j=1}^m phi_{n_j-1}(lambda_{V_j} - lambda_{V_0})`,
-   *            with `n_j >= 1` and `n_1+...+n_m <= p-1`.
+   * - simplex: with the multi-index `n_j >= 1`, `n_1+...+n_m <= p-1`, and the barycentric
+   *            coordinates `a,b,c,d` of `V_0,...,V_3`,
+   *   - vertex:   `a`,
+   *   - edge:     `a b phi_{n_1-1}(b-a)`,
+   *   - face:     `F_ij(a,b,c) = E_i(a,b) I_j^{2i}(c, a+b+c)` with `i = n_1+1`, `j = n_2`,
+   *   - interior: `T_ijk(a,b,c,d) = F_ij(a,b,c) I_k^{2(i+j)}(d, a+b+c+d)` with `k = n_3`,
+   *
+   *   where `E_i(a,b) = a b (a+b)^{i-2} phi_{i-2}((b-a)/(a+b))` is the homogenized Lobatto
+   *   function and `I_j^alpha` the scaled integrated Jacobi polynomial, see
+   *   \ref LobattoPolynomials::evaluateScaledLobatto and
+   *   \ref LobattoPolynomials::evaluateIntegratedJacobi. The face and interior functions
+   *   are the integrated Jacobi bubbles of
+   *
+   *     F. Fuentes, B. Keith, L. Demkowicz, S. Nagaraj: "Orientation embedded high order
+   *     shape functions for the exact sequence elements of all shapes",
+   *     Comput. Math. Appl. 70 (2015), Eqs. (5.8), (7.6), (7.7).
+   *
+   *   All shape functions of a sub-entity have the same trace as the corresponding
+   *   functions of the standalone sub-entity element with the same vertex order.
    *
    * For edges and faces, the vertex order is determined by the global face
    * orientation passed as `Experimental::FaceOrientations`. With this choice, the traces
@@ -434,7 +488,10 @@ namespace Impl {
                            std::vector<typename Traits::JacobianType>& out) const
     {
       out.resize(size());
-      evaluate<1>(x, [&](unsigned int i, const auto& jet) { out[i][0] = jet.g; });
+      evaluate<1>(x, [&](unsigned int i, const auto& jet) {
+        for (int k = 0; k < dim; ++k)
+          out[i][0][k] = jet.g[k];
+      });
     }
 
     //! Evaluate partial derivatives of total order <= 2 of all shape functions
@@ -515,7 +572,8 @@ namespace Impl {
             const int u = std::min(V[0], V[j]), v = std::max(V[0], V[j]);
             dir.index = (unsigned char)(pairIndex(u,v));
             dir.flip = V[0] > V[j];
-            kernelMax_[dir.index] = std::max(kernelMax_[dir.index], int(entity.maxIndex[j-1]) - 1);
+            if (entity.dim == 1)
+              kernelMax_[dir.index] = std::max(kernelMax_[dir.index], int(entity.maxIndex[0]) - 1);
           }
         }
       }
@@ -572,9 +630,12 @@ namespace Impl {
 
     // Evaluate the shape functions on simplices
     //
-    // The kernel functions phi_r(lambda_v - lambda_u) are evaluated once per pair of
-    // vertices u < v. For lambda_u - lambda_v, the symmetry phi_r(-s) = (-1)^r phi_r(s)
-    // is used.
+    // Edge functions: the kernel functions phi_r(lambda_v - lambda_u) are evaluated once
+    // per pair of vertices u < v. For lambda_u - lambda_v, the symmetry
+    // phi_r(-s) = (-1)^r phi_r(s) is used.
+    //
+    // Face and interior functions (integrated Jacobi bubbles): the factors E_i, I_j and
+    // I_k are tabulated once per sub-entity and combined per shape function.
     template<int d, class Sink>
     void evaluateSimplex (const typename Traits::DomainType& x, Sink& sink) const
     {
@@ -590,7 +651,7 @@ namespace Impl {
         gradLambda[k+1][k] = R(1);
       }
 
-      // kernel functions for all pairs of vertices
+      // kernel functions for all pairs of vertices that span an edge with shape functions
       std::array<std::array<std::array<R,d+1>, Poly::maxKernelOrder+1>, numPairs> phi;
       std::array<FieldVector<R,dim>, numPairs> gradS;
       for (int u = 0; u <= dim; ++u) {
@@ -610,7 +671,13 @@ namespace Impl {
         const auto& dirs = directions_[e];
         const int m = entity.dim;
 
-        // blending function: product of the barycentric coordinates of the vertices
+        if (m >= 2) {
+          evaluateSimplexBubbles<d>(entity, V, lambda, gradLambda, sink);
+          continue;
+        }
+
+        // vertex function lambda_{V_0}, or edge function
+        // lambda_{V_0} lambda_{V_1} phi_{n-1}(lambda_{V_1} - lambda_{V_0})
         auto blend = Jet<d>::one();
         for (int j = 0; j <= m; ++j) {
           std::array<R,d+1> f;
@@ -620,16 +687,103 @@ namespace Impl {
           blend = lobattoMultiply<d>(blend, f, gradLambda[V[j]]);
         }
 
-        for (unsigned int i = entity.offset; i < entity.offset + entity.size; ++i) {
-          const auto& n = data_->multiIndices[i];
-          bool negate = false;
-          for (int j = 0; j < m; ++j)
-            negate ^= dirs[j].flip && ((n[j]-1) & 1);
-          auto jet = negate ? -blend : blend;
-          for (int j = 0; j < m; ++j)
-            jet = lobattoMultiply<d>(jet, phi[dirs[j].index][n[j]-1], gradS[dirs[j].index]);
-          sink(i, jet);
+        if (m == 0) {
+          sink(entity.offset, blend);
+          continue;
         }
+
+        const int P = dirs[0].index;
+        for (unsigned int i = entity.offset; i < entity.offset + entity.size; ++i) {
+          const int r = data_->multiIndices[i][0] - 1;
+          const bool negate = dirs[0].flip && (r & 1);
+          sink(i, lobattoMultiply<d>(negate ? -blend : blend, phi[P][r], gradS[P]));
+        }
+      }
+    }
+
+    // Evaluate the integrated Jacobi bubbles of a face or the interior of a simplex
+    //
+    // With the barycentric coordinates a,b,c(,d) of the ordered vertices V_0,...,V_m of the
+    // sub-entity and the multi-index (n_1,...,n_m), i = n_1+1, j = n_2, k = n_3, the shape
+    // functions are
+    //
+    //   F_ij(a,b,c) = E_i(a,b) I_j^{2i}(c, a+b+c),               (face, m = 2)
+    //   T_ijk(a,b,c,d) = F_ij(a,b,c) I_k^{2(i+j)}(d, a+b+c+d),   (interior, m = 3)
+    //
+    // see LobattoPolynomials::evaluateScaledLobatto and evaluateIntegratedJacobi.
+    template<int d, class Sink>
+    void evaluateSimplexBubbles (const LobattoEntity& entity, const std::array<unsigned char,4>& V,
+                                 const std::array<R, dim+1>& lambda,
+                                 const std::array<FieldVector<R,dim>, dim+1>& gradLambda,
+                                 Sink& sink) const
+    {
+      constexpr unsigned int pMax = Poly::maxOrder;
+      using Partials = typename Poly::template Partials<d>;
+
+      const int m = entity.dim;
+      const unsigned int p = entity.maxIndex[0] + 1;   // order of the sub-entity
+      const unsigned int iMax = p - (m-1);
+
+      std::array<Partials, pMax+1> partials;
+      std::array<Jet<d>, pMax+1> E;                     // E[i]
+      std::array<Jet<d>, (pMax+1)*(pMax+2)/2> I2, I3;   // I2[offset2[i]+j], I3[offset3[i+j]+k]
+      std::array<unsigned int, pMax+1> offset2, offset3;
+
+      const R a = lambda[V[0]], b = lambda[V[1]], c = lambda[V[2]];
+      const auto& ga = gradLambda[V[0]];
+      const auto& gb = gradLambda[V[1]];
+      const auto& gc = gradLambda[V[2]];
+
+      // E_i(a,b)
+      Poly::template evaluateScaledLobatto<d>(iMax, a, b, partials);
+      for (unsigned int i = 2; i <= iMax; ++i)
+        E[i] = lobattoJetFromPartials<d>(partials[i], ga, gb);
+
+      // I_j^{2i}(c,t) with t = a+b+c
+      const R t = a + b + c;
+      FieldVector<R,dim> gt = ga;
+      gt += gb;
+      gt += gc;
+      // t = a+b+c is the constant 1 in the interior of a triangle (but not in a tetrahedron)
+      const bool constT = (m == dim && dim == 2);
+      unsigned int n = 0;
+      for (unsigned int i = 2; i <= iMax; ++i) {
+        const unsigned int jMax = p - i - (m-2);
+        Poly::template evaluateIntegratedJacobi<d>(jMax, 2*i, c, t, partials);
+        offset2[i] = n - 1;
+        for (unsigned int j = 1; j <= jMax; ++j)
+          I2[n++] = constT ? lobattoJetFromPartials<d,true>(partials[j], gc, gt)
+                           : lobattoJetFromPartials<d>(partials[j], gc, gt);
+      }
+
+      if (m == 2) {
+        for (unsigned int f = entity.offset; f < entity.offset + entity.size; ++f) {
+          const auto& mi = data_->multiIndices[f];
+          const unsigned int i = mi[0] + 1, j = mi[1];
+          sink(f, E[i] * I2[offset2[i] + j]);
+        }
+        return;
+      }
+
+      // I_k^{2(i+j)}(d,t3) with t3 = a+b+c+d, which is the constant 1 in the interior of
+      // a tetrahedron (only its value is used, without division)
+      assert(m == 3 && dim == 3);
+      const R dd = lambda[V[3]];
+      const auto& gd = gradLambda[V[3]];
+      const R t3 = t + dd;
+      n = 0;
+      for (unsigned int ij = 3; ij + 1 <= p; ++ij) {
+        const unsigned int kMax = p - ij;
+        Poly::template evaluateIntegratedJacobi<d>(kMax, 2*ij, dd, t3, partials);
+        offset3[ij] = n - 1;
+        for (unsigned int k = 1; k <= kMax; ++k)
+          I3[n++] = lobattoJetFromPartials<d,true>(partials[k], gd, gd);
+      }
+
+      for (unsigned int f = entity.offset; f < entity.offset + entity.size; ++f) {
+        const auto& mi = data_->multiIndices[f];
+        const unsigned int i = mi[0] + 1, j = mi[1], k = mi[2];
+        sink(f, (E[i] * I2[offset2[i] + j]) * I3[offset3[i+j] + k]);
       }
     }
 
@@ -646,7 +800,7 @@ namespace Impl {
     std::shared_ptr<const Data> data_;
     std::array<std::array<unsigned char,4>, maxEntities> vertices_{};
     std::array<std::array<Direction,3>, maxEntities> directions_{};
-    std::array<int, numPairs> kernelMax_{};   // maximal kernel index per pair of vertices (simplex)
+    std::array<int, numPairs> kernelMax_{};   // maximal kernel index per edge (simplex)
   };
 
 }} // end namespace Dune::Impl

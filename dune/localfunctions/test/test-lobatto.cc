@@ -143,6 +143,153 @@ void testJacobi (TestSuite& testSuite)
   testSuite.subTest(t);
 }
 
+// Test the partial derivatives of the scaled Jacobi polynomials J_n(s,t) = t^n P_n(s/t)
+// against the derivatives of P_n
+template<class R>
+void testScaledJacobiPartials (TestSuite& testSuite)
+{
+  using Poly = Impl::LobattoPolynomials<R>;
+  using PolyRef = Impl::LobattoPolynomials<long double>;
+  TestSuite t(std::string("scaled jacobi partials<") + Dune::className<R>() + ">");
+
+  const unsigned int nMax = 20;
+  std::vector<typename Poly::template Partials<2>> J(nMax+1);
+  std::vector<std::array<long double,3>> P(nMax+1);
+
+  for (auto [a,b] : std::vector<std::array<int,2>>{{0,0}, {1,1}, {3,1}, {12,1}}) {
+    for (long double tt : {1.0L, 0.5L}) {
+      for (long double sigma : {-1.0L, -0.6L, 0.0L, 0.3L, 1.0L}) {
+        const long double s = sigma*tt;
+        Poly::template evaluateScaledJacobiPartials<2>(nMax, a, b, R(s), R(tt), J);
+        PolyRef::template evaluateJacobi<2>(nMax, a, b, sigma, P);
+        for (unsigned int n = 0; n <= nMax; ++n) {
+          // J = t^n P, J_s = t^{n-1} P', J_t = n t^{n-1} P - s t^{n-2} P', ...
+          auto tp = [&](int k) { return std::pow(tt, (long double)(int(n)-k)); };
+          const std::array<long double,6> ref{
+            tp(0)*P[n][0],
+            tp(1)*P[n][1],
+            n*tp(1)*P[n][0] - s*tp(2)*P[n][1],
+            tp(2)*P[n][2],
+            (n-1.0L)*tp(2)*P[n][1] - s*tp(3)*P[n][2],
+            n*(n-1.0L)*tp(2)*P[n][0] - 2*(n-1.0L)*s*tp(3)*P[n][1] + s*s*tp(4)*P[n][2]
+          };
+          const long double scale = binomialReference(n+std::max(a,b),n) * std::pow(tt,-4.0L);
+          const long double nab = n*(n+a+b+1.0L);
+          const std::array<long double,6> derivativeScale{1, nab, nab, nab*nab, nab*nab, nab*nab};
+          for (int k = 0; k < 6; ++k)
+            t.check(closeTo(J[n][k], ref[k], scale*derivativeScale[k], 64*(n+1)), "partial")
+              << "a=" << a << " b=" << b << " n=" << n << " s=" << s << " t=" << tt << " k=" << k
+              << ": " << J[n][k] << " vs " << ref[k];
+        }
+      }
+    }
+  }
+
+  testSuite.subTest(t);
+}
+
+
+// Test the homogenized Lobatto functions E_i(a,b) and the scaled integrated Jacobi
+// polynomials I_j^alpha(x,t) used by the simplex bubbles
+template<class R>
+void testSimplexFactors (TestSuite& testSuite)
+{
+  using Poly = Impl::LobattoPolynomials<R>;
+  using PolyRef = Impl::LobattoPolynomials<long double>;
+  TestSuite t(std::string("simplex bubble factors<") + Dune::className<R>() + ">");
+
+  const unsigned int nMax = Poly::maxOrder;
+  std::vector<typename Poly::template Partials<2>> F(nMax+1), G(nMax+1);
+  std::vector<typename Poly::template Partials<0>> F0(nMax+1);
+
+  // Euler relations of a homogeneous polynomial f of degree n in (u,w)
+  auto checkEuler = [&](const auto& f, unsigned int n, long double u, long double w, long double scale,
+                        const std::string& name) {
+    const long double factor = 64*(n+1);
+    t.check(closeTo(R(u*f[1] + w*f[2]), n*(long double)(f[0]), scale, factor), name + ": Euler")
+      << "n=" << n << " u=" << u << " w=" << w;
+    t.check(closeTo(R(u*f[3] + w*f[4]), (n-1.0L)*f[1], scale*n, factor), name + ": Euler (u)")
+      << "n=" << n << " u=" << u << " w=" << w;
+    t.check(closeTo(R(u*f[4] + w*f[5]), (n-1.0L)*f[2], scale*n, factor), name + ": Euler (w)")
+      << "n=" << n << " u=" << u << " w=" << w;
+  };
+
+  // E_i(1-y,y) = l_i(y) and the derivatives along the edge
+  for (long double y : {0.0L, 1e-6L, 0.1L, 0.5L, 0.73L, 1.0L-1e-9L, 1.0L}) {
+    const LegendreReference L(nMax, 2*y-1);
+    for (long double sum : {1.0L, 0.6L, 0.05L}) {
+      const long double a = (1-y)*sum, b = y*sum;
+      Poly::template evaluateScaledLobatto<2>(nMax, R(a), R(b), F);
+      Poly::template evaluateScaledLobatto<0>(nMax, R(a), R(b), F0);
+      for (unsigned int i = 2; i <= nMax; ++i) {
+        const long double c = std::sqrt(2.0L*(2*i-1));
+        const long double si = std::pow(sum, (long double)(i));
+        const long double ref[3] = {(L.P[i] - L.P[i-2]) / c, c*L.P[i-1], 2*c*L.dP[i-1]};
+        const long double scale = 4*si;
+        t.check(closeTo(F[i][0], si*ref[0], scale, 16*(i+1)), "E_i = l_i") << "i=" << i << " y=" << y << " sum=" << sum;
+        t.check(F[i][0] == F0[i][0], "E_i with d=0 and d=2 differ") << "i=" << i << " y=" << y;
+        t.check(closeTo(R(F[i][2] - F[i][1]), si/sum*ref[1], scale/sum*c*c, 16*(i+1)), "d/dy E_i = l_i'")
+          << "i=" << i << " y=" << y << " sum=" << sum;
+        t.check(closeTo(R(F[i][3] - 2*F[i][4] + F[i][5]), si/(sum*sum)*ref[2], scale/(sum*sum)*c*c*i*i, 16*(i+1)), "d2/dy2 E_i = l_i''")
+          << "i=" << i << " y=" << y << " sum=" << sum;
+        checkEuler(F[i], i, a, b, scale*c*c*i, "E_i");
+      }
+    }
+  }
+
+  // I_j^alpha: d/dx I_j^alpha(x,t) = t^{j-1} P_{j-1}^{(alpha,0)}(2x/t-1), the value is the integral
+  // of this derivative, and I_j^alpha is homogeneous of degree j
+  std::vector<std::array<long double,2>> P(nMax+1);
+  for (int alpha : {1, 2, 4, 9, 2*int(nMax)-2}) {
+    for (long double tt : {1.0L, 0.7L, 0.1L}) {
+      for (long double xi : {0.0L, 1e-7L, 0.2L, 0.5L, 0.9L, 1.0L}) {
+        const long double x = xi*tt;
+        Poly::template evaluateIntegratedJacobi<2>(nMax, alpha, R(x), R(tt), F);
+        Poly::template evaluateIntegratedJacobi<0>(nMax, alpha, R(x), R(tt), F0);
+        PolyRef::template evaluateJacobi<1>(nMax-1, alpha, 0, 2*xi-1, P);
+
+        // value by Gauss quadrature of the derivative
+        std::vector<long double> integral(nMax+1, 0.0L);
+        for (const auto& qp : QuadratureRules<double,1>::rule(GeometryTypes::line, 2*nMax)) {
+          std::vector<std::array<long double,2>> Pq(nMax+1);
+          PolyRef::template evaluateJacobi<0>(nMax-1, alpha, 0, 2*xi*qp.position()[0]-1, Pq);
+          for (unsigned int j = 1; j <= nMax; ++j)
+            integral[j] += qp.weight() * x * std::pow(tt, (long double)(j-1)) * Pq[j-1][0];
+        }
+
+        for (unsigned int j = 1; j <= nMax; ++j) {
+          const long double tj = std::pow(tt, (long double)(j));
+          const long double scale = tj * binomialReference(j-1+alpha, j-1);
+          const long double factor = 64*(j+1);
+          t.check(F[j][0] == F0[j][0], "I_j with d=0 and d=2 differ") << "j=" << j;
+          t.check(closeTo(F[j][1], tj/tt*P[j-1][0], scale/tt, factor), "d/dx I_j")
+            << "alpha=" << alpha << " j=" << j << " x=" << x << " t=" << tt << ": " << F[j][1] << " vs " << tj/tt*P[j-1][0];
+          t.check(closeTo(F[j][3], 2*tj/(tt*tt)*P[j-1][1], scale/(tt*tt)*j*(j+alpha), factor), "d2/dx2 I_j")
+            << "alpha=" << alpha << " j=" << j << " x=" << x << " t=" << tt;
+          // the quadrature points are double precision
+          t.check(std::abs((long double)(F[j][0]) - integral[j]) <= 64*(j+1)*scale
+                    * std::max<long double>(std::numeric_limits<R>::epsilon(), 1e-15L), "I_j = integral")
+            << "alpha=" << alpha << " j=" << j << " x=" << x << " t=" << tt << ": " << F[j][0] << " vs " << integral[j];
+          checkEuler(F[j], j, x, tt, scale/tt*j*(j+alpha), "I_j");
+        }
+      }
+    }
+
+    // t = 0 is admissible
+    Poly::template evaluateIntegratedJacobi<2>(nMax, alpha, R(0.3), R(0), F);
+    Poly::template evaluateIntegratedJacobi<2>(nMax, alpha, R(0.6), R(0), G);
+    for (unsigned int j = 1; j <= nMax; ++j) {
+      using std::isfinite;
+      t.check(isfinite(F[j][0]) && isfinite(F[j][1]) && isfinite(F[j][5]), "I_j(x,0) finite");
+      const long double scale = binomialReference(2*j-2+alpha, j-1);
+      t.check(closeTo(G[j][0], std::pow(2.0L,(long double)(j))*F[j][0], scale, 64*(j+1)), "I_j(2x,0) = 2^j I_j(x,0)") << "j=" << j;
+    }
+  }
+
+  testSuite.subTest(t);
+}
+
+
 // Test the 1d Lobatto and kernel functions against independent reference formulas
 template<class R>
 void testLobatto1d (TestSuite& testSuite)
@@ -495,9 +642,115 @@ void testHierarchy (TestSuite& testSuite, unsigned int maxOrder)
 }
 
 
+// The shape functions associated to a sub-entity S vanish on all facets that do not contain S
+template<class LFE>
+void testBoundaryVanishing (TestSuite& testSuite, unsigned int maxOrder, int stride)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const auto& re = referenceElement<double,dim>(type);
+  const int nVertices = re.size(dim);
+  TestSuite t(std::string("boundary vanishing ") + (type.isCube() ? "cube" : "simplex") + std::to_string(dim) + "d");
+
+  // vertex set of a sub-entity as bit mask
+  auto vertexMask = [&](int i, int c) {
+    unsigned int mask = 0;
+    for (int k = 0; k < re.size(i,c,dim); ++k)
+      mask |= 1u << re.subEntity(i,c,k,dim);
+    return mask;
+  };
+
+  const std::vector<std::array<double,4>> weights = {
+    {0.6, 0.3, 0.1, 0.0}, {0.2, 0.5, 0.3, 0.0}, {0.1, 0.2, 0.3, 0.4}, {1.0, 0.0, 0.0, 0.0}
+  };
+
+  std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> values;
+  for (unsigned int p = 1; p <= maxOrder; ++p) {
+    for (const auto& ids : permutations(nVertices, stride)) {
+      LFE fe(p, orientationsFromIds<dim>(type, ids));
+      for (int f = 0; f < re.size(1); ++f) {
+        const unsigned int facetMask = vertexMask(f,1);
+        const int nv = re.size(f,1,dim);
+        for (const auto& w : weights) {
+          FieldVector<double,dim> x(0.0);
+          double sum = 0;
+          for (int k = 0; k < nv; ++k) {
+            x.axpy(w[k], re.position(re.subEntity(f,1,k,dim),dim));
+            sum += w[k];
+          }
+          x /= sum;
+          fe.localBasis().evaluateFunction(x, values);
+          for (std::size_t j = 0; j < fe.size(); ++j) {
+            const auto& lk = fe.localCoefficients().localKey(j);
+            const unsigned int mask = vertexMask(lk.subEntity(), lk.codim());
+            if ((mask & facetMask) == mask)
+              continue;
+            t.check(std::abs(values[j][0]) <= 1e-13, "shape function does not vanish")
+              << "p=" << p << " facet " << f << " dof " << j << " (" << lk << "): " << values[j][0];
+          }
+        }
+      }
+    }
+  }
+
+  testSuite.subTest(t);
+}
+
+
+// The face functions of a tetrahedron restricted to a face coincide with the interior
+// functions of a triangle with the globally ordered face vertices
+void testTetrahedronFaceRestriction (TestSuite& testSuite, unsigned int maxOrder)
+{
+  using Tet = LobattoSimplexLocalFiniteElement<double,double,3>;
+  using Tri = LobattoSimplexLocalFiniteElement<double,double,2>;
+  const auto& re = referenceElement<double,3>(GeometryTypes::tetrahedron);
+  TestSuite t("tetrahedron face restriction");
+
+  const std::vector<std::array<double,3>> weights = {
+    {0.6, 0.3, 0.1}, {0.2, 0.5, 0.3}, {0.1, 0.1, 0.8}, {1.0/3, 1.0/3, 1.0/3}, {0.5, 0.5, 0.0}
+  };
+
+  std::vector<FieldVector<double,1>> vTet, vTri;
+  std::size_t comparisons = 0;
+  for (unsigned int p = 3; p <= maxOrder; ++p) {
+    const Tri tri(p);
+    for (const auto& ids : permutations(4)) {
+      const Tet tet(p, orientationsFromIds<3>(GeometryTypes::tetrahedron, ids));
+      const auto& basis = tet.localBasis();
+      for (std::size_t e = 0; e < basis.data().entities.size(); ++e) {
+        const auto& entity = basis.data().entities[e];
+        if (entity.dim != 2)
+          continue;
+        const auto& V = basis.entityVertices(e);
+        for (const auto& w : weights) {
+          FieldVector<double,3> x(0.0);
+          for (int k = 0; k < 3; ++k)
+            x.axpy(w[k], re.position(V[k],3));
+          basis.evaluateFunction(x, vTet);
+          tri.localBasis().evaluateFunction({w[1], w[2]}, vTri);
+          for (unsigned int l = 0; l < entity.size; ++l) {
+            // the interior functions of the triangle are the last ones
+            const std::size_t jTri = tri.size() - entity.size + l;
+            t.require(tri.localCoefficients().localKey(jTri).codim() == 0, "triangle interior function");
+            ++comparisons;
+            t.check(almostEqual(vTet[entity.offset+l][0], vTri[jTri][0], 1e-12))
+              << "p=" << p << " face " << int(entity.index) << " dof " << l << ": "
+              << vTet[entity.offset+l][0] << " != " << vTri[jTri][0];
+          }
+        }
+      }
+    }
+  }
+  t.check(comparisons > 0, "Nothing compared");
+
+  testSuite.subTest(t);
+}
+
+
 template<class LFE>
 void testAll (TestSuite& testSuite, unsigned int maxOrderFE, int stride)
 {
+  testBoundaryVanishing<LFE>(testSuite, maxOrderFE+1, stride);
   testLocalFE<LFE>(testSuite, maxOrderFE, stride);
   for (unsigned int p = 1; p <= maxOrderFE+1; ++p)
     testTraceConsistency<LFE>(testSuite, p, 1);
@@ -517,6 +770,12 @@ int main (int argc, char** argv)
   testLobatto1d<double>(testSuite);
   testLobatto1d<long double>(testSuite);
   testLobatto1dValues(testSuite);
+  testScaledJacobiPartials<float>(testSuite);
+  testScaledJacobiPartials<double>(testSuite);
+  testScaledJacobiPartials<long double>(testSuite);
+  testSimplexFactors<float>(testSuite);
+  testSimplexFactors<double>(testSuite);
+  testSimplexFactors<long double>(testSuite);
 
   testAll<LobattoCubeLocalFiniteElement<double,double,1>>(testSuite, 10, 1);
   testAll<LobattoSimplexLocalFiniteElement<double,double,1>>(testSuite, 10, 1);
@@ -524,7 +783,10 @@ int main (int argc, char** argv)
   testAll<LobattoSimplexLocalFiniteElement<double,double,2>>(testSuite, 6, 1);
   testAll<LobattoSimplexLocalFiniteElement<double,double,3>>(testSuite, 5, 5);
 
+  testTetrahedronFaceRestriction(testSuite, 8);
+
   // For hexahedra, only test a subset of the 8! vertex permutations
+  testBoundaryVanishing<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 4, 401);
   testLocalFE<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 3, 4001);
   for (unsigned int p = 1; p <= 4; ++p)
     testTraceConsistency<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, p, 37);
