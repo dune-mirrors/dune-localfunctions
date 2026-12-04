@@ -10,6 +10,7 @@
 #include <bit>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <numeric>
 #include <type_traits>
@@ -263,10 +264,16 @@ namespace Impl {
   template<int dim, bool cube>
   struct LobattoShapeData
   {
+    //! Whether the reference element is a cube (or a simplex)
+    static constexpr bool isCube = cube;
+
     std::vector<LobattoEntity> entities;
     std::vector<std::array<unsigned char,3>> multiIndices;
     std::vector<LocalKey> localKeys;
     unsigned int maxOrder = 1;
+
+    //! Bit `e'` of `closure[e]` is set if `entities[e']` is a sub-entity of (or equal to) `entities[e]`
+    std::vector<std::uint32_t> closure;
 
     template<class Orders>
     explicit LobattoShapeData (const Orders& orders)
@@ -353,6 +360,18 @@ namespace Impl {
           }
         }
       }
+
+      // closure of the sub-entities, by inclusion of their vertex sets
+      static_assert(Dune::power(3,dim) <= 32, "Entity masks need at most 32 bits");
+      std::vector<std::uint32_t> vertices(entities.size(), 0u);
+      for (std::size_t e = 0; e < entities.size(); ++e)
+        for (int k = 0; k < re.size(entities[e].index, entities[e].codim, dim); ++k)
+          vertices[e] |= 1u << re.subEntity(entities[e].index, entities[e].codim, k, dim);
+      closure.assign(entities.size(), 0u);
+      for (std::size_t e = 0; e < entities.size(); ++e)
+        for (std::size_t e2 = 0; e2 < entities.size(); ++e2)
+          if ((vertices[e2] & vertices[e]) == vertices[e2])
+            closure[e] |= 1u << e2;
     }
 
     static constexpr GeometryType type ()
@@ -417,13 +436,15 @@ namespace Impl {
   template<class D, class R, int dim, bool cube>
   class LobattoLocalBasis
   {
-    using Data = LobattoShapeData<dim,cube>;
     using Poly = LobattoPolynomials<R>;
 
-    // maximal number of sub-entities of the reference element
+  public:
+    //! Orientation independent data of the shape functions
+    using Data = LobattoShapeData<dim,cube>;
+
+    //! Maximal number of sub-entities of the reference element
     static constexpr std::size_t maxEntities = cube ? Dune::power(3,dim) : Dune::power(2,dim+1)-1;
 
-  public:
     using Traits = LocalBasisTraits<D,dim,FieldVector<D,dim>,R,1,FieldVector<R,1>,FieldMatrix<R,1,dim> >;
     using Orientations = Experimental::FaceOrientations<dim>;
 
@@ -481,6 +502,20 @@ namespace Impl {
     {
       out.resize(size());
       evaluate<0>(x, [&](unsigned int i, const auto& jet) { out[i] = jet.v; });
+    }
+
+    /**
+     * \brief Evaluate the shape functions associated to the closure of a sub-entity
+     *
+     * Only the entries of `out` of the shape functions associated to the sub-entities in
+     * `data().closure[e]` are set. All other shape functions vanish on `data().entities[e]`.
+     * The vector `out` must have the size \ref size().
+     */
+    void evaluateFunctionOnClosure (std::size_t e, const typename Traits::DomainType& x,
+                                    std::vector<typename Traits::RangeType>& out) const
+    {
+      assert(out.size() == size());
+      evaluate<0>(x, [&](unsigned int i, const auto& jet) { out[i] = jet.v; }, data_->closure[e]);
     }
 
     //! Evaluate the Jacobians of all shape functions
@@ -541,15 +576,16 @@ namespace Impl {
     template<int d>
     using Jet = LobattoJet<R,dim,d>;
 
-    // Evaluate all shape functions together with derivatives up to order d and pass the
-    // result to `sink(i, jet)`
+    // Evaluate the shape functions of the sub-entities in `entityMask` (bit e for
+    // data().entities[e]) together with derivatives up to order d and pass the result to
+    // `sink(i, jet)`
     template<int d, class Sink>
-    void evaluate (const typename Traits::DomainType& x, Sink&& sink) const
+    void evaluate (const typename Traits::DomainType& x, Sink&& sink, std::uint32_t entityMask = ~0u) const
     {
       if constexpr(cube)
-        evaluateCube<d>(x, sink);
+        evaluateCube<d>(x, sink, entityMask);
       else
-        evaluateSimplex<d>(x, sink);
+        evaluateSimplex<d>(x, sink, entityMask);
     }
 
     // Decode the free directions of all sub-entities from their ordered vertices
@@ -591,7 +627,7 @@ namespace Impl {
     // V_0 -> V_j in the negative direction of axis k, the reflection symmetry
     // l_n(1-x_k) = (-1)^n l_n(x_k), n >= 2, is used.
     template<int d, class Sink>
-    void evaluateCube (const typename Traits::DomainType& x, Sink& sink) const
+    void evaluateCube (const typename Traits::DomainType& x, Sink& sink, std::uint32_t entityMask) const
     {
       const unsigned int p = data_->maxOrder;
 
@@ -601,6 +637,8 @@ namespace Impl {
         Poly::template evaluate<d>(p, R(x[k]), lk[k]);
 
       for (std::size_t e = 0; e < data_->entities.size(); ++e) {
+        if (!((entityMask >> e) & 1u))
+          continue;
         const auto& entity = data_->entities[e];
         const auto& dirs = directions_[e];
         const unsigned int V0 = vertices_[e][0];
@@ -637,7 +675,7 @@ namespace Impl {
     // Face and interior functions (integrated Jacobi bubbles): the factors E_i, I_j and
     // I_k are tabulated once per sub-entity and combined per shape function.
     template<int d, class Sink>
-    void evaluateSimplex (const typename Traits::DomainType& x, Sink& sink) const
+    void evaluateSimplex (const typename Traits::DomainType& x, Sink& sink, std::uint32_t entityMask) const
     {
       // barycentric coordinates and their gradients
       std::array<R, dim+1> lambda;
@@ -652,12 +690,20 @@ namespace Impl {
       }
 
       // kernel functions for all pairs of vertices that span an edge with shape functions
+      // in entityMask
+      std::uint32_t pairMask = ~0u;
+      if (entityMask != ~0u) {
+        pairMask = 0u;
+        for (std::size_t e = 0; e < data_->entities.size(); ++e)
+          if (((entityMask >> e) & 1u) && data_->entities[e].dim == 1)
+            pairMask |= 1u << directions_[e][0].index;
+      }
       std::array<std::array<std::array<R,d+1>, Poly::maxKernelOrder+1>, numPairs> phi;
       std::array<FieldVector<R,dim>, numPairs> gradS;
       for (int u = 0; u <= dim; ++u) {
         for (int v = u+1; v <= dim; ++v) {
           const int P = pairIndex(u,v);
-          if (kernelMax_[P] < 0)
+          if (kernelMax_[P] < 0 || !((pairMask >> P) & 1u))
             continue;
           Poly::template evaluateKernel<d>(kernelMax_[P], lambda[v] - lambda[u], phi[P]);
           gradS[P] = gradLambda[v];
@@ -666,6 +712,8 @@ namespace Impl {
       }
 
       for (std::size_t e = 0; e < data_->entities.size(); ++e) {
+        if (!((entityMask >> e) & 1u))
+          continue;
         const auto& entity = data_->entities[e];
         const auto& V = vertices_[e];
         const auto& dirs = directions_[e];

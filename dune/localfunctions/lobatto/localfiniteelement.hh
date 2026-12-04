@@ -57,18 +57,25 @@ namespace Impl {
    * `Experimental::FaceOrientations`. For a default constructed orientation, the local
    * orientation of the reference element is used.
    *
-   * \tparam D     Type used for domain coordinates
-   * \tparam R     Type used for function values
-   * \tparam dim   Dimension of the reference element
-   * \tparam cube  Whether the reference element is a cube (or a simplex)
+   * The local interpolation is selected by a policy type `Interpolation`, which provides
+   * the member alias template `Interpolation::LocalInterpolation<LB>` for the local basis
+   * type `LB`. This type must be constructible from `const LB&` and copyable. The
+   * provided policies are \ref LobattoL2Interpolation (default) and
+   * \ref LobattoH1SeminormInterpolation.
+   *
+   * \tparam D              Type used for domain coordinates
+   * \tparam R              Type used for function values
+   * \tparam dim            Dimension of the reference element
+   * \tparam cube           Whether the reference element is a cube (or a simplex)
+   * \tparam Interpolation  Policy that selects the local interpolation
    */
-  template<class D, class R, int dim, bool cube>
+  template<class D, class R, int dim, bool cube, class Interpolation = LobattoL2Interpolation>
   class LobattoLocalFiniteElement
   {
     using Data = LobattoShapeData<dim,cube>;
     using LB = LobattoLocalBasis<D,R,dim,cube>;
     using LC = LobattoLocalCoefficients<dim,cube>;
-    using LI = LobattoLocalInterpolation<LB>;
+    using LI = typename Interpolation::template LocalInterpolation<LB>;
 
   public:
     //! Export number types, dimensions, etc.
@@ -151,24 +158,26 @@ namespace Impl {
  *
  * See \ref Impl::LobattoLocalFiniteElement for details.
  *
- * \tparam D    Type used for domain coordinates
- * \tparam R    Type used for function values
- * \tparam dim  Dimension of the reference cube
+ * \tparam D              Type used for domain coordinates
+ * \tparam R              Type used for function values
+ * \tparam dim            Dimension of the reference cube
+ * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation or \ref LobattoH1SeminormInterpolation
  */
-template<class D, class R, int dim>
-using LobattoCubeLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,dim,true>;
+template<class D, class R, int dim, class Interpolation = LobattoL2Interpolation>
+using LobattoCubeLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,dim,true,Interpolation>;
 
 /**
  * \brief Hierarchic Lobatto finite element of arbitrary order on simplices
  *
  * See \ref Impl::LobattoLocalFiniteElement for details.
  *
- * \tparam D    Type used for domain coordinates
- * \tparam R    Type used for function values
- * \tparam dim  Dimension of the reference simplex
+ * \tparam D              Type used for domain coordinates
+ * \tparam R              Type used for function values
+ * \tparam dim            Dimension of the reference simplex
+ * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation or \ref LobattoH1SeminormInterpolation
  */
-template<class D, class R, int dim>
-using LobattoSimplexLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,dim,false>;
+template<class D, class R, int dim, class Interpolation = LobattoL2Interpolation>
+using LobattoSimplexLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,dim,false,Interpolation>;
 
 } // end namespace Dune
 

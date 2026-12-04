@@ -7,13 +7,18 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <dune/common/classname.hh>
+#include <dune/common/dynmatrix.hh>
+#include <dune/common/dynvector.hh>
 #include <dune/common/indices.hh>
 #include <dune/common/test/testsuite.hh>
 
@@ -747,6 +752,398 @@ void testTetrahedronFaceRestriction (TestSuite& testSuite, unsigned int maxOrder
 }
 
 
+
+// A smooth, non-polynomial test function
+template<int dim>
+double smoothFunction (const FieldVector<double,dim>& x)
+{
+  double s = 0, t = 0;
+  for (int k = 0; k < dim; ++k) {
+    s += (k+1) * 0.7 * x[k];
+    t += x[k] * x[(k+1)%dim];
+  }
+  return std::exp(s) * std::cos(3*t + x[0]);
+}
+
+template<int dim>
+FieldVector<double,dim> smoothGradient (const FieldVector<double,dim>& x)
+{
+  double s = 0, t = 0;
+  for (int k = 0; k < dim; ++k) {
+    s += (k+1) * 0.7 * x[k];
+    t += x[k] * x[(k+1)%dim];
+  }
+  FieldVector<double,dim> g;
+  for (int k = 0; k < dim; ++k) {
+    // d/dx_k of t = sum_l x_l x_{l+1}, and of 3t + x_0
+    const double dt = (dim == 1) ? 2*x[0]
+                    : (dim == 2) ? 2*x[(k+1)%dim]
+                    : x[(k+1)%dim] + x[(k+dim-1)%dim];
+    const double dArg = 3*dt + (k == 0 ? 1 : 0);
+    g[k] = std::exp(s) * ((k+1) * 0.7 * std::cos(3*t + x[0]) - std::sin(3*t + x[0]) * dArg);
+  }
+  return g;
+}
+
+
+// Interpolating a shape function gives the corresponding unit coefficient vector
+template<class LFE>
+void testInterpolationOfModes (TestSuite& testSuite, unsigned int maxOrder, int stride, const std::string& name)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const int nVertices = referenceElement<double,dim>(type).size(dim);
+  TestSuite t("interpolation of modes " + name);
+
+  std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> values;
+  std::vector<double> coeffs;
+  for (unsigned int p = 1; p <= maxOrder; ++p) {
+    for (const auto& ids : permutations(nVertices, stride)) {
+      LFE fe(p, orientationsFromIds<dim>(type, ids));
+      for (std::size_t j = 0; j < fe.size(); ++j) {
+        auto psi = [&](const FieldVector<double,dim>& x) {
+          fe.localBasis().evaluateFunction(x, values);
+          return values[j];
+        };
+        fe.localInterpolation().interpolate(psi, coeffs);
+        for (std::size_t k = 0; k < fe.size(); ++k)
+          t.check(std::abs(coeffs[k] - (j == k ? 1.0 : 0.0)) <= 1e-10)
+            << "p=" << p << " mode " << j << " coefficient " << k << ": " << coeffs[k];
+      }
+    }
+  }
+
+  testSuite.subTest(t);
+}
+
+
+// Symmetries of the reference element as permutations of its vertices
+template<int dim>
+std::vector<std::vector<int>> referenceSymmetries (GeometryType type)
+{
+  const int nVertices = referenceElement<double,dim>(type).size(dim);
+  if (type.isSimplex())
+    return permutations(nVertices);
+
+  // permutation sigma of the axes and reflections: bit k of pi(v) = bit sigma(k) of v xor flip_k
+  std::vector<std::vector<int>> result;
+  for (const auto& sigma : permutations(dim)) {
+    for (int flip = 0; flip < (1 << dim); ++flip) {
+      std::vector<int> pi(nVertices);
+      for (int v = 0; v < nVertices; ++v) {
+        int w = 0;
+        for (int k = 0; k < dim; ++k)
+          w |= (((v >> sigma[k]) & 1) ^ ((flip >> k) & 1)) << k;
+        pi[v] = w;
+      }
+      result.push_back(pi);
+    }
+  }
+  return result;
+}
+
+// Values of the linear (simplex) or multilinear (cube) vertex functions
+template<int dim>
+std::vector<double> vertexFunctions (GeometryType type, const FieldVector<double,dim>& xi)
+{
+  const int nVertices = referenceElement<double,dim>(type).size(dim);
+  std::vector<double> N(nVertices, 1.0);
+  for (int v = 0; v < nVertices; ++v) {
+    if (type.isSimplex())
+      N[v] = (v == 0) ? 1.0 - std::accumulate(xi.begin(), xi.end(), 0.0) : xi[v-1];
+    else
+      for (int k = 0; k < dim; ++k)
+        N[v] *= ((v >> k) & 1) ? xi[k] : 1.0 - xi[k];
+  }
+  return N;
+}
+
+// Interpolate a smooth function on the reference element, viewed from all numberings of
+// its vertices by symmetries of the reference element, and compare the coefficients of
+// the shared vertices, edges, and faces. This is the property needed for a conforming
+// interpolation into a global basis.
+template<class LFE>
+void testSharedCoefficients (TestSuite& testSuite, unsigned int maxOrder, int stride, const std::string& name)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const auto& re = referenceElement<double,dim>(type);
+  const int nVertices = re.size(dim);
+  TestSuite t("shared coefficients " + name);
+
+  // global ids of the physical vertices
+  std::vector<int> physicalIds(nVertices);
+  for (int v = 0; v < nVertices; ++v)
+    physicalIds[v] = (5*v + 3) % nVertices;
+
+  const auto symmetries = referenceSymmetries<dim>(type);
+  std::vector<double> coeffs;
+  for (unsigned int p = 1; p <= maxOrder; ++p) {
+    // (sorted physical vertices of the sub-entity, dof index) -> coefficient
+    std::map<std::pair<std::vector<int>,unsigned int>, double> reference;
+    std::size_t comparisons = 0;
+    for (std::size_t sym = 0; sym < symmetries.size(); sym += stride) {
+      const auto& pi = symmetries[sym];
+      std::vector<int> ids(nVertices);
+      for (int v = 0; v < nVertices; ++v)
+        ids[v] = physicalIds[pi[v]];
+      LFE fe(p, orientationsFromIds<dim>(type, ids));
+
+      // the element geometry maps local vertex v to the physical vertex pi(v)
+      auto f = [&](const FieldVector<double,dim>& xi) {
+        const auto N = vertexFunctions<dim>(type, xi);
+        FieldVector<double,dim> x(0.0);
+        for (int v = 0; v < nVertices; ++v)
+          x.axpy(N[v], re.position(pi[v],dim));
+        return smoothFunction<dim>(x);
+      };
+      fe.localInterpolation().interpolate(f, coeffs);
+
+      for (std::size_t j = 0; j < fe.size(); ++j) {
+        const auto& lk = fe.localCoefficients().localKey(j);
+        if (lk.codim() == 0)
+          continue;
+        std::vector<int> vertices;
+        for (int k = 0; k < re.size(lk.subEntity(), lk.codim(), dim); ++k)
+          vertices.push_back(pi[re.subEntity(lk.subEntity(), lk.codim(), k, dim)]);
+        std::sort(vertices.begin(), vertices.end());
+        auto [it,inserted] = reference.try_emplace({vertices, lk.index()}, coeffs[j]);
+        if (!inserted) {
+          ++comparisons;
+          t.check(almostEqual(it->second, coeffs[j], 1e-10))
+            << "p=" << p << " symmetry " << sym << " dof " << j << " (" << lk << "): "
+            << coeffs[j] << " != " << it->second;
+        }
+      }
+    }
+    t.check(comparisons > 0, "Nothing compared");
+  }
+
+  testSuite.subTest(t);
+}
+
+
+// Copies, moved, and reoriented elements interpolate like newly constructed ones, also
+// after the original element is destroyed
+template<class LFE>
+void testInterpolationCopies (TestSuite& testSuite, unsigned int p, const std::string& name)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const int nVertices = referenceElement<double,dim>(type).size(dim);
+  TestSuite t("interpolation copies " + name);
+
+  std::vector<int> ids1(nVertices), ids2(nVertices);
+  std::iota(ids1.begin(), ids1.end(), 0);
+  std::iota(ids2.rbegin(), ids2.rend(), 0);
+  const auto o1 = orientationsFromIds<dim>(type, ids1);
+  const auto o2 = orientationsFromIds<dim>(type, ids2);
+
+  auto interpolate = [](const LFE& fe) {
+    std::vector<double> c;
+    fe.localInterpolation().interpolate(smoothFunction<dim>, c);
+    return c;
+  };
+  auto equal = [](const std::vector<double>& a, const std::vector<double>& b) {
+    if (a.size() != b.size())
+      return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+      if (a[i] != b[i])
+        return false;
+    return true;
+  };
+
+  const auto expected1 = interpolate(LFE(p, o1));
+  const auto expected2 = interpolate(LFE(p, o2));
+
+  std::unique_ptr<LFE> original = std::make_unique<LFE>(p, o1);
+  interpolate(*original);   // fill the caches of the original
+  LFE copy(*original);
+  LFE reoriented(*original, o2);
+  LFE assigned(1u);
+  assigned = *original;
+  original.reset();
+  LFE moved(std::move(copy));
+
+  t.check(equal(interpolate(moved), expected1), "moved copy");
+  t.check(equal(interpolate(assigned), expected1), "assigned copy");
+  t.check(equal(interpolate(reoriented), expected2), "reoriented element");
+
+  // concurrent first use of the global cache, with an order that is not used elsewhere
+  const unsigned int q = p + 3;
+  const auto expected = interpolate(LFE(q, o2));
+  std::vector<std::vector<double>> results(4);
+  {
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < results.size(); ++i)
+      threads.emplace_back([&,i] { results[i] = interpolate(LFE(q+1, o2)); });
+    for (auto& thread : threads)
+      thread.join();
+  }
+  const auto expectedQ1 = interpolate(LFE(q+1, o2));
+  for (const auto& r : results)
+    t.check(equal(r, expectedQ1), "concurrent interpolation");
+  t.check(!expected.empty());
+
+  testSuite.subTest(t);
+}
+
+
+// Reference implementation of the hierarchical H1-seminorm projection, with the gradient
+// of the function given explicitly
+template<class LFE, class F, class G>
+std::vector<double> h1ReferenceInterpolation (const LFE& fe, const F& f, const G& gradient, int quadratureOrder)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const auto& basis = fe.localBasis();
+  const auto& data = basis.data();
+  const auto& re = referenceElement<double,dim>(LFE::type());
+  std::vector<double> out(fe.size(), 0.0);
+  std::vector<FieldMatrix<double,1,dim>> J;
+
+  for (std::size_t e = 0; e < data.entities.size(); ++e) {
+    const auto& entity = data.entities[e];
+    const auto& V = basis.entityVertices(e);
+    const int m = entity.dim;
+    if (m == 0) {
+      out[entity.offset] = f(re.position(V[0],dim));
+      continue;
+    }
+
+    // columns of the Jacobian of the parametrization of the sub-entity
+    std::vector<FieldVector<double,dim>> T(m);
+    for (int j = 0; j < m; ++j) {
+      T[j] = re.position(V[j+1],dim);
+      T[j] -= re.position(V[0],dim);
+    }
+    auto intrinsic = [&](const FieldVector<double,dim>& g) {
+      std::vector<double> r(m);
+      for (int j = 0; j < m; ++j)
+        r[j] = g * T[j];
+      return r;
+    };
+
+    const unsigned int n = entity.size;
+    DynamicMatrix<double> A(n, n, 0.0);
+    DynamicVector<double> b(n, 0.0);
+    auto assemble = [&](const auto& rule) {
+      for (const auto& qp : rule) {
+        FieldVector<double,dim> x = re.position(V[0],dim);
+        for (int j = 0; j < m; ++j)
+          x.axpy(qp.position()[j], T[j]);
+        basis.evaluateJacobian(x, J);
+        FieldVector<double,dim> gr = gradient(x);
+        for (unsigned int k = 0; k < entity.offset; ++k)
+          gr.axpy(-out[k], J[k][0]);
+        const auto ir = intrinsic(gr);
+        for (unsigned int l = 0; l < n; ++l) {
+          const auto il = intrinsic(J[entity.offset+l][0]);
+          for (unsigned int k = 0; k < n; ++k) {
+            const auto ik = intrinsic(J[entity.offset+k][0]);
+            for (int j = 0; j < m; ++j)
+              A[l][k] += qp.weight() * il[j] * ik[j];
+          }
+          for (int j = 0; j < m; ++j)
+            b[l] += qp.weight() * il[j] * ir[j];
+        }
+      }
+    };
+    const bool cube = LFE::type().isCube();
+    const GeometryType entityType = cube ? GeometryTypes::cube(m) : GeometryTypes::simplex(m);
+    if (m == 1) assemble(QuadratureRules<double,1>::rule(entityType, quadratureOrder));
+    else if (m == 2) assemble(QuadratureRules<double,2>::rule(entityType, quadratureOrder));
+    else assemble(QuadratureRules<double,3>::rule(entityType, quadratureOrder));
+
+    DynamicVector<double> c(n);
+    A.solve(c, b);
+    for (unsigned int l = 0; l < n; ++l)
+      out[entity.offset+l] = c[l];
+  }
+  return out;
+}
+
+// Compare the H1-seminorm interpolation (integration by parts, function values only) with
+// the reference implementation using the gradient of the function
+template<class LFE>
+void testH1Interpolation (TestSuite& testSuite, unsigned int maxOrder, const std::string& name)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const int nVertices = referenceElement<double,dim>(type).size(dim);
+  TestSuite t("H1 interpolation " + name);
+
+  std::vector<int> ids(nVertices);
+  for (int v = 0; v < nVertices; ++v)
+    ids[v] = (5*v + 3) % nVertices;
+
+  std::vector<double> coeffs;
+  for (unsigned int p = 1; p <= maxOrder; ++p) {
+    LFE fe(p, orientationsFromIds<dim>(type, ids));
+
+    // polynomial of degree p: both formulations are exact
+    auto poly = [&](const FieldVector<double,dim>& x) {
+      double y = 1;
+      for (int k = 0; k < dim; ++k)
+        y *= std::pow(x[k] - 0.3*k, int(p) / dim + (k < int(p) % dim ? 1 : 0));
+      return y;
+    };
+    auto polyGradient = [&](const FieldVector<double,dim>& x) {
+      FieldVector<double,dim> g;
+      for (int k = 0; k < dim; ++k) {
+        g[k] = 1;
+        for (int l = 0; l < dim; ++l) {
+          const int e = int(p) / dim + (l < int(p) % dim ? 1 : 0);
+          g[k] *= (l == k) ? (e == 0 ? 0.0 : e * std::pow(x[l] - 0.3*l, e-1)) : std::pow(x[l] - 0.3*l, e);
+        }
+      }
+      return g;
+    };
+    fe.localInterpolation().interpolate(poly, coeffs);
+    const auto refPoly = h1ReferenceInterpolation(fe, poly, polyGradient, 2*p);
+    for (std::size_t j = 0; j < fe.size(); ++j)
+      t.check(almostEqual(coeffs[j], refPoly[j], 1e-9))
+        << "polynomial p=" << p << " dof " << j << ": " << coeffs[j] << " != " << refPoly[j];
+
+    // Smooth function: the formulations differ by the quadrature error of the integration
+    // by parts, which uses the quadrature order 2p of the interpolation. Compare the
+    // interpolation errors of both and of the L2 interpolation.
+    fe.localInterpolation().interpolate(smoothFunction<dim>, coeffs);
+    const auto ref = h1ReferenceInterpolation(fe, smoothFunction<dim>, smoothGradient<dim>, 2*p+16);
+    std::vector<double> coeffsL2;
+    Impl::LobattoLocalInterpolation<typename LFE::Traits::LocalBasisType, Impl::LobattoProjection::L2>(fe.localBasis())
+      .interpolate(smoothFunction<dim>, coeffsL2);
+
+    std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> values;
+    std::array<double,3> err{};
+    for (const auto& qp : QuadratureRules<double,dim>::rule(type, 2*p+16)) {
+      fe.localBasis().evaluateFunction(qp.position(), values);
+      std::array<double,3> fh{};
+      for (std::size_t j = 0; j < fe.size(); ++j) {
+        fh[0] += coeffs[j] * values[j][0];
+        fh[1] += ref[j] * values[j][0];
+        fh[2] += coeffsL2[j] * values[j][0];
+      }
+      const double fx = smoothFunction<dim>(qp.position());
+      for (int k = 0; k < 3; ++k)
+        err[k] += qp.weight() * (fh[k] - fx) * (fh[k] - fx);
+    }
+    for (auto& e : err)
+      e = std::sqrt(e);
+    double maxDiff = 0;
+    for (std::size_t j = 0; j < fe.size(); ++j)
+      maxDiff = std::max(maxDiff, std::abs(coeffs[j] - ref[j]));
+    t.check(err[0] <= 1.5 * err[1]) << "smooth function p=" << p << ": L2 error " << err[0]
+      << " of the interpolant, " << err[1] << " with exact H1 projection";
+    if (std::getenv("LOBATTO_VERBOSE"))
+      std::cout << "H1 interpolation " << name << " p=" << p << ": max coefficient difference to exact H1 "
+                << maxDiff << ", L2 errors: H1 (point values) " << err[0] << ", H1 (exact) " << err[1]
+                << ", L2 projection " << err[2] << "\n";
+  }
+
+  testSuite.subTest(t);
+}
+
+
 template<class LFE>
 void testAll (TestSuite& testSuite, unsigned int maxOrderFE, int stride)
 {
@@ -792,6 +1189,56 @@ int main (int argc, char** argv)
     testTraceConsistency<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, p, 37);
   testPolynomialReproduction<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 4);
   testHierarchy<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 4);
+
+  // interpolation (step 3)
+  using H1 = LobattoH1SeminormInterpolation;
+  using Line = LobattoCubeLocalFiniteElement<double,double,1>;
+  using LineH1 = LobattoCubeLocalFiniteElement<double,double,1,H1>;
+  using Quad = LobattoCubeLocalFiniteElement<double,double,2>;
+  using QuadH1 = LobattoCubeLocalFiniteElement<double,double,2,H1>;
+  using Hex = LobattoCubeLocalFiniteElement<double,double,3>;
+  using HexH1 = LobattoCubeLocalFiniteElement<double,double,3,H1>;
+  using Tri = LobattoSimplexLocalFiniteElement<double,double,2>;
+  using TriH1 = LobattoSimplexLocalFiniteElement<double,double,2,H1>;
+  using Tet = LobattoSimplexLocalFiniteElement<double,double,3>;
+  using TetH1 = LobattoSimplexLocalFiniteElement<double,double,3,H1>;
+
+  testInterpolationOfModes<Line>(testSuite, 10, 1, "line L2");
+  testInterpolationOfModes<LineH1>(testSuite, 10, 1, "line H1");
+  testInterpolationOfModes<Quad>(testSuite, 5, 5, "quadrilateral L2");
+  testInterpolationOfModes<QuadH1>(testSuite, 5, 5, "quadrilateral H1");
+  testInterpolationOfModes<Tri>(testSuite, 6, 1, "triangle L2");
+  testInterpolationOfModes<TriH1>(testSuite, 6, 1, "triangle H1");
+  testInterpolationOfModes<Tet>(testSuite, 5, 5, "tetrahedron L2");
+  testInterpolationOfModes<TetH1>(testSuite, 5, 5, "tetrahedron H1");
+  testInterpolationOfModes<Hex>(testSuite, 3, 4001, "hexahedron L2");
+  testInterpolationOfModes<HexH1>(testSuite, 3, 4001, "hexahedron H1");
+
+  testSharedCoefficients<Line>(testSuite, 8, 1, "line L2");
+  testSharedCoefficients<LineH1>(testSuite, 8, 1, "line H1");
+  testSharedCoefficients<Quad>(testSuite, 6, 1, "quadrilateral L2");
+  testSharedCoefficients<QuadH1>(testSuite, 6, 1, "quadrilateral H1");
+  testSharedCoefficients<Tri>(testSuite, 6, 1, "triangle L2");
+  testSharedCoefficients<TriH1>(testSuite, 6, 1, "triangle H1");
+  testSharedCoefficients<Tet>(testSuite, 5, 1, "tetrahedron L2");
+  testSharedCoefficients<TetH1>(testSuite, 5, 1, "tetrahedron H1");
+  testSharedCoefficients<Hex>(testSuite, 4, 1, "hexahedron L2");
+  testSharedCoefficients<HexH1>(testSuite, 4, 1, "hexahedron H1");
+
+  testInterpolationCopies<Quad>(testSuite, 3, "quadrilateral L2");
+  testInterpolationCopies<TetH1>(testSuite, 4, "tetrahedron H1");
+  testInterpolationCopies<Hex>(testSuite, 2, "hexahedron L2");
+
+  testH1Interpolation<LineH1>(testSuite, 10, "line");
+  testH1Interpolation<QuadH1>(testSuite, 6, "quadrilateral");
+  testH1Interpolation<TriH1>(testSuite, 6, "triangle");
+  testH1Interpolation<TetH1>(testSuite, 5, "tetrahedron");
+  testH1Interpolation<HexH1>(testSuite, 4, "hexahedron");
+
+  testPolynomialReproduction<QuadH1>(testSuite, 6);
+  testPolynomialReproduction<TriH1>(testSuite, 6);
+  testPolynomialReproduction<TetH1>(testSuite, 5);
+  testPolynomialReproduction<HexH1>(testSuite, 4);
 
   return testSuite.exit();
 }
