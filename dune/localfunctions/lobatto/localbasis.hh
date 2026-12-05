@@ -25,6 +25,7 @@
 #include <dune/localfunctions/common/localbasis.hh>
 #include <dune/localfunctions/lobatto/cubekernel.hh>
 #include <dune/localfunctions/lobatto/orientation.hh>
+#include <dune/localfunctions/lobatto/prismkernel.hh>
 #include <dune/localfunctions/lobatto/shapedata.hh>
 #include <dune/localfunctions/lobatto/simplexkernel.hh>
 
@@ -37,8 +38,9 @@ namespace Impl {
   {
     static constexpr GeometryType geometryType = id;
     static_assert(lobattoSupports(geometryType), "Lobatto elements are not implemented on this reference element");
-    using type = std::conditional_t<geometryType.isCube(),
-      LobattoCubeKernel<R,geometryType.dim()>, LobattoSimplexKernel<R,geometryType.dim()>>;
+    using type = std::conditional_t<geometryType.isCube(), LobattoCubeKernel<R,geometryType.dim()>,
+                 std::conditional_t<geometryType.isPrism(), LobattoPrismKernel<R>,
+                                    LobattoSimplexKernel<R,geometryType.dim()>>>;
   };
 
 
@@ -47,7 +49,7 @@ namespace Impl {
   // --------------------------------------------------------------------------
 
   /**
-   * \brief Hierarchic Lobatto shape functions on cubes and simplices
+   * \brief Hierarchic Lobatto shape functions on cubes, simplices, and prisms
    *
    * The shape functions follow
    *
@@ -78,8 +80,11 @@ namespace Impl {
    *     shape functions for the exact sequence elements of all shapes",
    *     Comput. Math. Appl. 70 (2015), Eqs. (5.8), (7.6), (7.7).
    *
-   *   All shape functions of a sub-entity have the same trace as the corresponding
-   *   functions of the standalone sub-entity element with the same vertex order.
+   * - prism: products of triangle functions in `(x_0,x_1)` and Lobatto functions in
+   *   `x_2`, see \ref LobattoPrismKernel.
+   *
+   * All shape functions of a sub-entity have the same trace as the corresponding
+   * functions of the standalone sub-entity element with the same vertex order.
    *
    * For edges and faces, the vertex order is determined by the global face
    * orientation passed as `Experimental::FaceOrientations`. With this choice, the traces
@@ -87,7 +92,7 @@ namespace Impl {
    *
    * The multi-indices of the shape functions are described in \ref LobattoShapeData.
    * The shape functions are evaluated by a kernel class per element shape,
-   * \ref LobattoCubeKernel or \ref LobattoSimplexKernel.
+   * \ref LobattoCubeKernel, \ref LobattoSimplexKernel, or \ref LobattoPrismKernel.
    *
    * \tparam D   Type to represent the field in the domain
    * \tparam R   Type to represent the field in the range

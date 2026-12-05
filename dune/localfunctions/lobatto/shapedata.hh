@@ -38,17 +38,31 @@ namespace Impl {
    * \brief Canonical id of a geometry type in the Lobatto elements
    *
    * The geometry types `simplex(1)` and `cube(1)` are both identified with
-   * `GeometryTypes::line`, so that there is a single line element.
+   * `GeometryTypes::line`, so that there is a single line element. The topology id of a
+   * sub-entity type obtained from a reference element may differ from the one of the
+   * corresponding `GeometryTypes` constant in its lowest bit, which `GeometryType`'s
+   * comparison ignores. The canonical id is the one of the `GeometryTypes` constant.
    */
   constexpr GeometryType::Id lobattoGeometryId (GeometryType type)
   {
-    return type.dim() == 1 ? GeometryType::Id(GeometryTypes::line) : GeometryType::Id(type);
+    const unsigned int dim = type.dim();
+    if (dim == 1)
+      return GeometryTypes::line;
+    if (type.isSimplex())
+      return GeometryTypes::simplex(dim);
+    if (type.isCube())
+      return GeometryTypes::cube(dim);
+    if (type.isPrism())
+      return GeometryTypes::prism;
+    if (type.isPyramid())
+      return GeometryTypes::pyramid;
+    return type;
   }
 
   //! Whether the Lobatto elements are implemented on the reference element of `type`
   constexpr bool lobattoSupports (GeometryType type)
   {
-    return type.dim() <= 3 && (type.isCube() || type.isSimplex());
+    return type.dim() <= 3 && (type.isCube() || type.isSimplex() || type.isPrism());
   }
 
   //! Number of sub-entities (of all codimensions) of the reference element of `type`
@@ -78,6 +92,13 @@ namespace Impl {
   {
     constexpr GeometryType type = id;
     constexpr int dim = type.dim();
+    if constexpr(type.isPrism()) {
+      f(std::integral_constant<GeometryType::Id, GeometryTypes::line>{});
+      f(std::integral_constant<GeometryType::Id, GeometryTypes::triangle>{});
+      f(std::integral_constant<GeometryType::Id, GeometryTypes::quadrilateral>{});
+      f(std::integral_constant<GeometryType::Id, GeometryTypes::prism>{});
+      return;
+    }
     auto shape = [&](auto m) {
       constexpr unsigned int mm = decltype(m)::value;
       if constexpr(type.isCube())
@@ -126,9 +147,13 @@ namespace Impl {
    * type of the sub-entity, for the order `p` (or `p_k` per direction):
    *
    * - line, quadrilateral, hexahedron: `n_k = 2,...,p_k` (Lobatto index),
-   * - triangle, tetrahedron: `n_k >= 1` with `n_1 + ... + n_m <= p-1`.
+   * - triangle, tetrahedron: `n_k >= 1` with `n_1 + ... + n_m <= p-1`,
+   * - prism: `(n_1,n_2)` from the triangle set for the order `p_1` in the plane, and the
+   *   Lobatto index `n_3 = 2,...,p_3` in the vertical direction.
    *
    * Within a sub-entity, the multi-indices are ordered in shells of increasing degree.
+   * The degree is `max_k n_k` on cubes, `n_1+...+n_m+1` on simplices, and
+   * `max(n_1+n_2+1, n_3)` on prisms.
    *
    * \tparam id  Canonical geometry type of the reference element, see \ref lobattoGeometryId
    */
@@ -160,12 +185,11 @@ namespace Impl {
         for (int i = 0; i < re.size(c); ++i) {
           const int m = dim - c;
           const GeometryType subType = re.type(i,c);
-          const bool tensor = subType.isCube();
 
           // polynomial order in each free direction
           std::array<unsigned int,3> p{};
           for (int k = 0; k < m; ++k) {
-            const auto requested = (c == 0 && type().isCube()) ? orders(0,0,k) : orders(i,c,0);
+            const auto requested = (c == 0) ? orders(0,0,interiorDirection(k)) : orders(i,c,0);
             if (requested < 1 || requested > pMax)
               DUNE_THROW(Dune::RangeError, "Lobatto local basis: order " << requested << " of sub-entity (" << i
                 << "," << c << ") not in the supported range 1,...," << pMax);
@@ -174,7 +198,9 @@ namespace Impl {
           }
 
           const auto mi = m == 0 ? std::vector<MultiIndex>{{0,0,0}}
-                        : tensor ? tensorModes(m, p) : simplexModes(m, p[0]);
+                        : subType.isCube() ? tensorModes(m, p)
+                        : subType.isSimplex() ? simplexModes(m, p[0])
+                        : prismModes(p[0], p[2]);
 
           if (mi.empty())
             continue;
@@ -237,6 +263,43 @@ namespace Impl {
     }
 
   private:
+    // The direction of the interior orders (see LobattoOrders) used for the free direction k
+    // of the element interior: per axis on cubes, the single order 0 on simplices, and on
+    // prisms order 0 in the plane of the triangle and order 2 in the vertical direction.
+    static constexpr unsigned int interiorDirection (int k)
+    {
+      if constexpr(type().isCube())
+        return k;
+      else if constexpr(type().isPrism())
+        return k == 2 ? 2 : 0;
+      else
+        return 0;
+    }
+
+    // Products of the triangle modes for the order pTriangle and the Lobatto indices
+    // 2,...,pVertical. Grouped by degree max(n_1+n_2+1, n_3), then ordered by n_3 and by
+    // the order of the triangle modes, so that the order does not depend on the orders.
+    static std::vector<MultiIndex> prismModes (unsigned int pTriangle, unsigned int pVertical)
+    {
+      std::vector<MultiIndex> modes;
+      const auto triangle = simplexModes(2, pTriangle);
+      if (triangle.empty() || pVertical < 2)
+        return modes;
+      modes.reserve(triangle.size() * (pVertical - 1));
+      for (unsigned int n3 = 2; n3 <= pVertical; ++n3)
+        for (const auto& t : triangle)
+          modes.push_back({t[0], t[1], static_cast<unsigned char>(n3)});
+
+      const auto key = [](const MultiIndex& a) {
+        const int planar = a[0] + a[1];
+        return std::array<int,4>{std::max(planar + 1, int(a[2])), a[2], planar, a[1]};
+      };
+      std::sort(modes.begin(), modes.end(), [&](const auto& a, const auto& b) {
+        return key(a) < key(b);
+      });
+      return modes;
+    }
+
     // Enumerate with the first index varying fastest, then group by maximal degree.
     static std::vector<MultiIndex> tensorModes (int dim, const std::array<unsigned int,3>& orders)
     {

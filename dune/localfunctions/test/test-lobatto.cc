@@ -53,6 +53,13 @@ std::vector<std::vector<int>> permutations (int n, int stride = 1)
   return result;
 }
 
+std::string shapeName (GeometryType type)
+{
+  if (type.isPrism())
+    return "prism";
+  return std::string(type.isCube() ? "cube" : "simplex") + std::to_string(type.dim()) + "d";
+}
+
 template<int dim>
 Experimental::FaceOrientations<dim> orientationsFromIds (GeometryType type, const std::vector<int>& ids)
 {
@@ -448,7 +455,7 @@ void testLocalFE (TestSuite& testSuite, unsigned int maxOrder, int stride)
   constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
   const GeometryType type = LFE::type();
   const int nVertices = referenceElement<double,dim>(type).size(dim);
-  TestSuite t(std::string("testFE ") + (type.isCube() ? "cube" : "simplex") + std::to_string(dim) + "d");
+  TestSuite t(std::string("testFE ") + shapeName(type));
 
   for (unsigned int p = 1; p <= maxOrder; ++p) {
     for (const auto& ids : permutations(nVertices, stride)) {
@@ -465,7 +472,7 @@ void testLocalFE (TestSuite& testSuite, unsigned int maxOrder, int stride)
       for (int c = 1; c < dim; ++c)
         for (int i = 0; i < re.size(c); ++i)
           orders.set(i, c, 1 + (i + c + p) % (p + 1));
-      if (type.isCube())
+      if (!type.isSimplex())
         for (int k = 0; k < dim; ++k)
           orders.setInterior(k, 1 + (k + p) % (p + 2));
       for (const auto& ids : permutations(nVertices, 3*stride)) {
@@ -479,26 +486,26 @@ void testLocalFE (TestSuite& testSuite, unsigned int maxOrder, int stride)
 }
 
 
-// Check that the shape functions associated to a sub-entity coincide on this
-// sub-entity when viewed from elements with different local vertex orders. This
-// is the property that is needed for a conforming global basis.
+// Values of the shape functions of sub-entities at test points: (sorted ids of the
+// sub-entity, dof index, point index) -> value. The key only depends on the global vertex
+// ids, so the map can be shared by elements of different types.
+using TraceReference = std::map<std::tuple<std::vector<int>,unsigned int,std::size_t>, double>;
+
+// Evaluate the shape functions associated to the edges and faces of elements with all (or
+// every `stride`th) vertex numbering at test points defined by the global vertex ids, and
+// compare with the values in `reference`, or add them.
 template<class LFE>
-void testTraceConsistency (TestSuite& testSuite, unsigned int p, int stride)
+void collectTraces (TestSuite& t, unsigned int p, int stride, TraceReference& reference, std::size_t& comparisons)
 {
   constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
   const GeometryType type = LFE::type();
   const auto& re = referenceElement<double,dim>(type);
   const int nVertices = re.size(dim);
-  TestSuite t(std::string("trace consistency ") + (type.isCube() ? "cube" : "simplex") + std::to_string(dim) + "d");
 
   // weights for test points on the sub-entities, attached to the sorted vertex ids
   const std::vector<std::array<double,4>> weights = {
     {0.6, 0.3, 0.1, 0.0}, {0.2, 0.5, 0.3, 0.0}, {0.1, 0.2, 0.3, 0.4}, {0.4, 0.1, 0.25, 0.25}
   };
-
-  // reference values: (sorted ids of sub-entity, dof index, point index) -> value
-  std::map<std::tuple<std::vector<int>,unsigned int,std::size_t>, double> reference;
-  std::size_t comparisons = 0;
 
   std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> values;
   for (const auto& ids : permutations(nVertices, stride)) {
@@ -547,14 +554,94 @@ void testTraceConsistency (TestSuite& testSuite, unsigned int p, int stride)
               ++comparisons;
               t.check(almostEqual(it->second, double(values[j][0])))
                 << "codim " << c << " sub-entity " << i << " dof " << lk.index()
-                << " ids " << ids[0] << ids[1] << "...: " << it->second << " != " << values[j][0];
+                << " (" << shapeName(type) << ") ids " << ids[0] << ids[1] << "...: " << it->second << " != " << values[j][0];
             }
           }
         }
       }
     }
   }
+}
+
+// Check that the shape functions associated to a sub-entity coincide on this
+// sub-entity when viewed from elements with different local vertex orders. This
+// is the property that is needed for a conforming global basis.
+template<class LFE>
+void testTraceConsistency (TestSuite& testSuite, unsigned int p, int stride)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  TestSuite t(std::string("trace consistency ") + shapeName(type));
+
+  TraceReference reference;
+  std::size_t comparisons = 0;
+  collectTraces<LFE>(t, p, stride, reference, comparisons);
   t.check(dim == 1 || p < 2 || comparisons > 0, "Nothing compared");
+
+  testSuite.subTest(t);
+}
+
+// The traces on shared edges and faces also coincide between elements of different types:
+// prism and hexahedron on quadrilaterals, prism and tetrahedron on triangles.
+void testTracesBetweenShapes (TestSuite& testSuite, unsigned int p)
+{
+  TestSuite t("traces between element shapes p=" + std::to_string(p));
+  TraceReference reference;
+  std::size_t comparisons = 0;
+  collectTraces<LobattoPrismLocalFiniteElement<double,double>>(t, p, 1, reference, comparisons);
+  const std::size_t prismOnly = comparisons;
+  collectTraces<LobattoSimplexLocalFiniteElement<double,double,3>>(t, p, 1, reference, comparisons);
+  collectTraces<LobattoCubeLocalFiniteElement<double,double,3>>(t, p, 37, reference, comparisons);
+  t.check(p < 2 || comparisons > prismOnly, "Nothing compared between shapes");
+  testSuite.subTest(t);
+}
+
+// The ordered vertices of edges and faces are given by the global vertex ids: for edges by
+// increasing id, for faces the vertex A with the smallest id, its neighbor in the face with
+// the smaller id, and its other neighbor (see Experimental::FaceOrientations).
+template<class LFE>
+void testEntityVertexOrder (TestSuite& testSuite, int stride)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const auto& re = referenceElement<double,dim>(type);
+  const int nVertices = re.size(dim);
+  TestSuite t("entity vertex order " + shapeName(type));
+
+  // vertices connected by an edge of the reference element
+  std::vector<std::vector<bool>> adjacent(nVertices, std::vector<bool>(nVertices, false));
+  for (int i = 0; i < re.size(dim-1); ++i) {
+    const int u = re.subEntity(i,dim-1,0,dim), v = re.subEntity(i,dim-1,1,dim);
+    adjacent[u][v] = adjacent[v][u] = true;
+  }
+
+  for (const auto& ids : permutations(nVertices, stride)) {
+    // order 3, so that all edges and faces have shape functions
+    LFE fe(3, orientationsFromIds<dim>(type, ids));
+    const auto& basis = fe.localBasis();
+    for (std::size_t e = 0; e < basis.data().entities.size(); ++e) {
+      const auto& entity = basis.data().entities[e];
+      if (entity.codim == 0 || entity.dim == 0)
+        continue;
+      std::vector<int> vertices;
+      for (int k = 0; k < re.size(entity.index, entity.codim, dim); ++k)
+        vertices.push_back(re.subEntity(entity.index, entity.codim, k, dim));
+      const auto byId = [&](int a, int b) { return ids[a] < ids[b]; };
+      const int A = *std::min_element(vertices.begin(), vertices.end(), byId);
+      std::vector<int> expected{A};
+      std::vector<int> neighbors;
+      for (int v : vertices)
+        if (v != A && adjacent[A][v])
+          neighbors.push_back(v);
+      std::sort(neighbors.begin(), neighbors.end(), byId);
+      expected.insert(expected.end(), neighbors.begin(), neighbors.end());
+
+      const auto& V = basis.entityVertices(e);
+      for (int j = 0; j <= entity.dim; ++j)
+        t.check(V[j] == expected[j]) << "codim " << int(entity.codim) << " sub-entity " << int(entity.index)
+          << " vertex " << j << ": " << int(V[j]) << " != " << expected[j];
+    }
+  }
 
   testSuite.subTest(t);
 }
@@ -567,7 +654,7 @@ void testPolynomialReproduction (TestSuite& testSuite, unsigned int maxOrder)
   constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
   const GeometryType type = LFE::type();
   const int nVertices = referenceElement<double,dim>(type).size(dim);
-  TestSuite t(std::string("polynomial reproduction ") + (type.isCube() ? "cube" : "simplex") + std::to_string(dim) + "d");
+  TestSuite t(std::string("polynomial reproduction ") + shapeName(type));
 
   std::vector<int> ids(nVertices);
   std::iota(ids.rbegin(), ids.rend(), 0);
@@ -583,7 +670,10 @@ void testPolynomialReproduction (TestSuite& testSuite, unsigned int maxOrder)
     while (true) {
       unsigned int total = std::accumulate(e.begin(), e.end(), 0u);
       unsigned int maxE = *std::max_element(e.begin(), e.end());
-      if ((type.isCube() && maxE <= p) || (!type.isCube() && total <= p))
+      const bool inSpace = type.isCube() ? maxE <= p
+                         : type.isPrism() ? (e[0] + e[1] <= p && e[dim-1] <= p)
+                         : total <= p;
+      if (inSpace)
         exponents.push_back(e);
       int k = 0;
       for (; k < dim; ++k) {
@@ -622,7 +712,7 @@ void testHierarchy (TestSuite& testSuite, unsigned int maxOrder)
 {
   constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
   const GeometryType type = LFE::type();
-  TestSuite t(std::string("hierarchy ") + (type.isCube() ? "cube" : "simplex") + std::to_string(dim) + "d");
+  TestSuite t(std::string("hierarchy ") + shapeName(type));
 
   std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> v0, v1;
   for (unsigned int p = 1; p < maxOrder; ++p) {
@@ -656,7 +746,7 @@ void testBoundaryVanishing (TestSuite& testSuite, unsigned int maxOrder, int str
   const GeometryType type = LFE::type();
   const auto& re = referenceElement<double,dim>(type);
   const int nVertices = re.size(dim);
-  TestSuite t(std::string("boundary vanishing ") + (type.isCube() ? "cube" : "simplex") + std::to_string(dim) + "d");
+  TestSuite t(std::string("boundary vanishing ") + shapeName(type));
 
   // vertex set of a sub-entity as bit mask
   auto vertexMask = [&](int i, int c) {
@@ -826,6 +916,20 @@ std::vector<std::vector<int>> referenceSymmetries (GeometryType type)
   if (type.isSimplex())
     return permutations(nVertices);
 
+  // permutation of the triangle times an optional exchange of the two levels
+  if (type.isPrism()) {
+    std::vector<std::vector<int>> result;
+    for (const auto& sigma : permutations(3)) {
+      for (int flip = 0; flip < 2; ++flip) {
+        std::vector<int> pi(nVertices);
+        for (int v = 0; v < nVertices; ++v)
+          pi[v] = sigma[v % 3] + 3 * ((v / 3) ^ flip);
+        result.push_back(pi);
+      }
+    }
+    return result;
+  }
+
   // permutation sigma of the axes and reflections: bit k of pi(v) = bit sigma(k) of v xor flip_k
   std::vector<std::vector<int>> result;
   for (const auto& sigma : permutations(dim)) {
@@ -843,7 +947,7 @@ std::vector<std::vector<int>> referenceSymmetries (GeometryType type)
   return result;
 }
 
-// Values of the linear (simplex) or multilinear (cube) vertex functions
+// Values of the linear (simplex), multilinear (cube), or bilinear (prism) vertex functions
 template<int dim>
 std::vector<double> vertexFunctions (GeometryType type, const FieldVector<double,dim>& xi)
 {
@@ -852,6 +956,10 @@ std::vector<double> vertexFunctions (GeometryType type, const FieldVector<double
   for (int v = 0; v < nVertices; ++v) {
     if (type.isSimplex())
       N[v] = (v == 0) ? 1.0 - std::accumulate(xi.begin(), xi.end(), 0.0) : xi[v-1];
+    else if (type.isPrism()) {
+      const std::array<double,3> lambda{1.0 - xi[0] - xi[1], xi[0], xi[1]};
+      N[v] = lambda[v % 3] * ((v / 3) ? xi[dim-1] : 1.0 - xi[dim-1]);
+    }
     else
       for (int k = 0; k < dim; ++k)
         N[v] *= ((v >> k) & 1) ? xi[k] : 1.0 - xi[k];
@@ -1073,6 +1181,16 @@ void testModeOrdering (TestSuite& testSuite)
         {{0,3,0}, {1,3,0}, {2,3,0}, {3,3,0}, {1,2,0}, {2,1,0}, {2,1,1}, {2,1,2},
          {0,0,0}, {0,0,1}, {0,0,2}, {0,0,3}},
         {{1,1,1}, {2,1,1}, {1,2,1}, {1,1,2}});
+
+  // prism interior: order 4 in the plane (triangle modes (1,1), (2,1), (1,2)) and 3 vertically,
+  // grouped by the degree max(n_1+n_2+1, n_3), then by n_3
+  LobattoOrders<3> prismOrders(1);
+  prismOrders.setInterior(0, 4);
+  prismOrders.setInterior(2, 3);
+  check(LobattoPrismLocalFiniteElement<double,double>(prismOrders),
+        {{0,3,0}, {1,3,0}, {2,3,0}, {3,3,0}, {4,3,0}, {5,3,0},
+         {0,0,0}, {0,0,1}, {0,0,2}, {0,0,3}, {0,0,4}, {0,0,5}},
+        {{1,1,2}, {1,1,3}, {2,1,2}, {1,2,2}, {2,1,3}, {1,2,3}});
   testSuite.subTest(t);
 }
 
@@ -1135,8 +1253,7 @@ std::vector<double> h1ReferenceInterpolation (const LFE& fe, const F& f, const G
         }
       }
     };
-    const bool cube = LFE::type().isCube();
-    const GeometryType entityType = cube ? GeometryTypes::cube(m) : GeometryTypes::simplex(m);
+    const GeometryType entityType = entity.type;
     if (m == 1) assemble(QuadratureRules<double,1>::rule(entityType, quadratureOrder));
     else if (m == 2) assemble(QuadratureRules<double,2>::rule(entityType, quadratureOrder));
     else assemble(QuadratureRules<double,3>::rule(entityType, quadratureOrder));
@@ -1273,6 +1390,15 @@ int main (int argc, char** argv)
 
   testTetrahedronFaceRestriction(testSuite, 8);
 
+  // prism: all 720 vertex numberings for the traces, every 7th for the other tests
+  using Prism = LobattoPrismLocalFiniteElement<double,double>;
+  testAll<Prism>(testSuite, 4, 7);
+  testEntityVertexOrder<LobattoSimplexLocalFiniteElement<double,double,3>>(testSuite, 1);
+  testEntityVertexOrder<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 37);
+  testEntityVertexOrder<Prism>(testSuite, 1);
+  for (unsigned int p = 1; p <= 4; ++p)
+    testTracesBetweenShapes(testSuite, p);
+
   // For hexahedra, only test a subset of the 8! vertex permutations
   testBoundaryVanishing<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 4, 401);
   testLocalFE<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 3, 4001);
@@ -1293,6 +1419,7 @@ int main (int argc, char** argv)
   using TriH1 = LobattoSimplexLocalFiniteElement<double,double,2,H1>;
   using Tet = LobattoSimplexLocalFiniteElement<double,double,3>;
   using TetH1 = LobattoSimplexLocalFiniteElement<double,double,3,H1>;
+  using PrismH1 = LobattoPrismLocalFiniteElement<double,double,H1>;
 
   testInterpolationOfModes<Line>(testSuite, 10, 1, "line L2");
   testInterpolationOfModes<LineH1>(testSuite, 10, 1, "line H1");
@@ -1304,6 +1431,8 @@ int main (int argc, char** argv)
   testInterpolationOfModes<TetH1>(testSuite, 5, 5, "tetrahedron H1");
   testInterpolationOfModes<Hex>(testSuite, 3, 4001, "hexahedron L2");
   testInterpolationOfModes<HexH1>(testSuite, 3, 4001, "hexahedron H1");
+  testInterpolationOfModes<Prism>(testSuite, 4, 29, "prism L2");
+  testInterpolationOfModes<PrismH1>(testSuite, 4, 29, "prism H1");
 
   testSharedCoefficients<Line>(testSuite, 8, 1, "line L2");
   testSharedCoefficients<LineH1>(testSuite, 8, 1, "line H1");
@@ -1315,21 +1444,26 @@ int main (int argc, char** argv)
   testSharedCoefficients<TetH1>(testSuite, 5, 1, "tetrahedron H1");
   testSharedCoefficients<Hex>(testSuite, 4, 1, "hexahedron L2");
   testSharedCoefficients<HexH1>(testSuite, 4, 1, "hexahedron H1");
+  testSharedCoefficients<Prism>(testSuite, 5, 1, "prism L2");
+  testSharedCoefficients<PrismH1>(testSuite, 5, 1, "prism H1");
 
   testInterpolationCopies<Quad>(testSuite, 3, "quadrilateral L2");
   testInterpolationCopies<TetH1>(testSuite, 4, "tetrahedron H1");
   testInterpolationCopies<Hex>(testSuite, 2, "hexahedron L2");
+  testInterpolationCopies<PrismH1>(testSuite, 3, "prism H1");
 
   testH1Interpolation<LineH1>(testSuite, 10, "line");
   testH1Interpolation<QuadH1>(testSuite, 6, "quadrilateral");
   testH1Interpolation<TriH1>(testSuite, 6, "triangle");
   testH1Interpolation<TetH1>(testSuite, 5, "tetrahedron");
   testH1Interpolation<HexH1>(testSuite, 4, "hexahedron");
+  testH1Interpolation<PrismH1>(testSuite, 5, "prism");
 
   testPolynomialReproduction<QuadH1>(testSuite, 6);
   testPolynomialReproduction<TriH1>(testSuite, 6);
   testPolynomialReproduction<TetH1>(testSuite, 5);
   testPolynomialReproduction<HexH1>(testSuite, 4);
+  testPolynomialReproduction<PrismH1>(testSuite, 5);
 
   return testSuite.exit();
 }

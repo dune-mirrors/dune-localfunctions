@@ -10,6 +10,7 @@ install(FILES
   lobatto1d.hh
   orders.hh
   orientation.hh
+  prismkernel.hh
   shapedata.hh
   simplexkernel.hh
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dune/localfunctions/lobatto)

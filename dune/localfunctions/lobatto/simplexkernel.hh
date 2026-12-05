@@ -20,6 +20,65 @@ namespace Dune {
 namespace Impl {
 
   /**
+   * \brief The factors of the integrated Jacobi bubbles of a triangle
+   *
+   * For barycentric coordinates `a,b,c` (affine functions of the ambient coordinates) this
+   * tabulates `E_i(a,b)` and `I_j^{2i}(c,t)` with `t = a+b+c`, for `i >= 2`, `j >= 1` and
+   * `i+j <= sumMax`, as jets in the ambient coordinates. The triangle bubble is
+   * `F_ij = E_i I_j^{2i}`, see \ref LobattoPolynomials::evaluateScaledLobatto and
+   * \ref LobattoPolynomials::evaluateIntegratedJacobi.
+   *
+   * The jets are not initialized before \ref compute.
+   */
+  template<class R, int dim, int d>
+  class LobattoTriangleFactors
+  {
+    using Poly = LobattoPolynomials<R>;
+    using Jet = LobattoJet<R,dim,d>;
+    static constexpr unsigned int pMax = Poly::maxOrder;
+
+  public:
+    //! Tabulate the factors. If `constT`, the scale `t = a+b+c` is constant.
+    void compute (unsigned int sumMax, R a, R b, R c,
+                  const FieldVector<R,dim>& ga, const FieldVector<R,dim>& gb, const FieldVector<R,dim>& gc,
+                  bool constT)
+    {
+      std::array<typename Poly::template Partials<d>, pMax+1> partials;
+      const unsigned int iMax = sumMax - 1;
+
+      Poly::template evaluateScaledLobatto<d>(iMax, a, b, partials);
+      for (unsigned int i = 2; i <= iMax; ++i)
+        E_[i] = lobattoJetFromPartials<d>(partials[i], ga, gb);
+
+      const R t = a + b + c;
+      FieldVector<R,dim> gt = ga;
+      gt += gb;
+      gt += gc;
+      std::size_t n = 0;
+      for (unsigned int i = 2; i <= iMax; ++i) {
+        const unsigned int jMax = sumMax - i;
+        Poly::template evaluateIntegratedJacobi<d>(jMax, 2*i, c, t, partials);
+        offset_[i] = n;
+        for (unsigned int j = 1; j <= jMax; ++j)
+          I_[n++] = constT ? lobattoJetFromPartials<d,true>(partials[j], gc, gt)
+                           : lobattoJetFromPartials<d>(partials[j], gc, gt);
+      }
+    }
+
+    //! The triangle bubble `F_ij = E_i I_j^{2i}`
+    Jet face (unsigned int i, unsigned int j) const
+    {
+      return E_[i] * I_[offset_[i] + j - 1];
+    }
+
+  private:
+    std::array<Jet, pMax+1> E_;                       // E_[i]
+    std::array<Jet, (pMax+1)*(pMax+2)/2> I_;          // I_[offset_[i] + (j-1)]
+    std::array<std::size_t, pMax+1> offset_;
+  };
+
+
+  /**
    * \brief Evaluation of the Lobatto shape functions on the reference simplex
    *
    * Uses the ordered vertices of each entity directly, see \ref LobattoLocalBasis.
@@ -120,45 +179,18 @@ namespace Impl {
 
       const int m = entity.dim;
       const unsigned int p = entity.order[0];
-      const unsigned int iMax = p - (m-1);
 
-      std::array<Partials, pMax+1> partials;
-      std::array<Jet<d>, pMax+1> E;                     // E[i]
-      std::array<Jet<d>, (pMax+1)*(pMax+2)/2> I2, I3;   // I2[offset2[i]+(j-1)], I3[offset3[i+j]+(k-1)]
-      std::array<std::size_t, pMax+1> offset2, offset3;
-
-      const R a = lambda[V[0]], b = lambda[V[1]], c = lambda[V[2]];
-      const auto& ga = gradLambda[V[0]];
-      const auto& gb = gradLambda[V[1]];
-      const auto& gc = gradLambda[V[2]];
-
-      // E_i(a,b)
-      Poly::template evaluateScaledLobatto<d>(iMax, a, b, partials);
-      for (unsigned int i = 2; i <= iMax; ++i)
-        E[i] = lobattoJetFromPartials<d>(partials[i], ga, gb);
-
-      // I_j^{2i}(c,t) with t = a+b+c
-      const R t = a + b + c;
-      FieldVector<R,dim> gt = ga;
-      gt += gb;
-      gt += gc;
-      // t = a+b+c is the constant 1 in the interior of a triangle (but not in a tetrahedron)
-      const bool constT = (m == dim && dim == 2);
-      std::size_t n = 0;
-      for (unsigned int i = 2; i <= iMax; ++i) {
-        const unsigned int jMax = p - i - (m-2);
-        Poly::template evaluateIntegratedJacobi<d>(jMax, 2*i, c, t, partials);
-        offset2[i] = n;
-        for (unsigned int j = 1; j <= jMax; ++j)
-          I2[n++] = constT ? lobattoJetFromPartials<d,true>(partials[j], gc, gt)
-                           : lobattoJetFromPartials<d>(partials[j], gc, gt);
-      }
+      // E_i(a,b) and I_j^{2i}(c,t) with t = a+b+c, for i+j <= p (face) or i+j <= p-1 (interior).
+      // t is the constant 1 in the interior of a triangle (but not in a tetrahedron).
+      LobattoTriangleFactors<R,dim,d> triangle;
+      triangle.compute(m == 2 ? p : p-1, lambda[V[0]], lambda[V[1]], lambda[V[2]],
+                       gradLambda[V[0]], gradLambda[V[1]], gradLambda[V[2]], m == dim && dim == 2);
 
       if (m == 2) {
         for (auto f : entity.functionIndices()) {
           const auto& mi = data.multiIndices[f];
           const unsigned int i = mi[0] + 1, j = mi[1];
-          sink(f, E[i] * I2[offset2[i] + j - 1]);
+          sink(f, triangle.face(i, j));
         }
         return;
       }
@@ -166,10 +198,13 @@ namespace Impl {
       // I_k^{2(i+j)}(d,t3) with t3 = a+b+c+d, which is the constant 1 in the interior of
       // a tetrahedron (only its value is used, without division)
       assert(m == 3 && dim == 3);
+      std::array<Partials, pMax+1> partials;
+      std::array<Jet<d>, (pMax+1)*(pMax+2)/2> I3;     // I3[offset3[i+j]+(k-1)]
+      std::array<std::size_t, pMax+1> offset3;
       const R dd = lambda[V[3]];
       const auto& gd = gradLambda[V[3]];
-      const R t3 = t + dd;
-      n = 0;
+      const R t3 = lambda[V[0]] + lambda[V[1]] + lambda[V[2]] + dd;
+      std::size_t n = 0;
       for (unsigned int ij = 3; ij + 1 <= p; ++ij) {
         const unsigned int kMax = p - ij;
         Poly::template evaluateIntegratedJacobi<d>(kMax, 2*ij, dd, t3, partials);
@@ -181,7 +216,7 @@ namespace Impl {
       for (auto f : entity.functionIndices()) {
         const auto& mi = data.multiIndices[f];
         const unsigned int i = mi[0] + 1, j = mi[1], k = mi[2];
-        sink(f, (E[i] * I2[offset2[i] + j - 1]) * I3[offset3[i+j] + k - 1]);
+        sink(f, triangle.face(i, j) * I3[offset3[i+j] + k - 1]);
       }
     }
   };

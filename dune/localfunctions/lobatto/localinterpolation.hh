@@ -205,13 +205,14 @@ namespace Impl {
     constexpr int dim = type.dim();
     assert(key.type == id);
 
+    // The interior orders per free direction, see LobattoShapeData
     LobattoOrders<dim> orders(1u);
-    if constexpr(type.isCube()) {
+    if constexpr(type.isSimplex())
+      orders.set(0, 0, key.orders[0]);
+    else {
       for (int k = 0; k < dim; ++k)
         orders.setInterior(k, key.orders[k]);
     }
-    else
-      orders.set(0, 0, key.orders[0]);
 
     using Basis = LobattoLocalBasis<D,R,id>;
     const auto shapeData = std::make_shared<const typename Basis::Data>(orders);

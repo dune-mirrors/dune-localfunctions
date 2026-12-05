@@ -50,7 +50,7 @@ namespace Impl {
 
 
   /**
-   * \brief Hierarchic Lobatto finite element of arbitrary order on cubes or simplices
+   * \brief Hierarchic Lobatto finite element of arbitrary order on cubes, simplices, and prisms
    *
    * The polynomial order can be chosen separately for every sub-entity (edges,
    * faces, element interior), see \ref LobattoOrders. The shape functions on edges and
@@ -181,6 +181,21 @@ using LobattoCubeLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,Impl::
  */
 template<class D, class R, int dim, class Interpolation = LobattoL2Interpolation>
 using LobattoSimplexLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,Impl::lobattoGeometryId(GeometryTypes::simplex(dim)),Interpolation>;
+
+/**
+ * \brief Hierarchic Lobatto finite element of arbitrary order on the prism
+ *
+ * The shape functions span `P_p(T) x P_q([0,1])` on the reference prism, the product of
+ * the reference triangle `T` and the unit interval, with the interior orders `p` in the
+ * plane and `q` in the vertical direction, see \ref LobattoOrders. See
+ * \ref Impl::LobattoLocalFiniteElement and \ref Impl::LobattoPrismKernel for details.
+ *
+ * \tparam D              Type used for domain coordinates
+ * \tparam R              Type used for function values
+ * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation or \ref LobattoH1SeminormInterpolation
+ */
+template<class D, class R, class Interpolation = LobattoL2Interpolation>
+using LobattoPrismLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,GeometryTypes::prism,Interpolation>;
 
 } // end namespace Dune
 

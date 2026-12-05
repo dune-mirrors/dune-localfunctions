@@ -36,8 +36,10 @@ namespace Dune
    * codimension `c < dim`. Vertices always have order 1.
    *
    * - The element interior may have an anisotropic order, i.e., one order per
-   *   coordinate direction. This is only supported for cube elements. For
-   *   simplex elements the order in direction 0 is used.
+   *   coordinate direction. For cube elements all directions are used. For prism
+   *   elements, direction 0 is the order in the plane of the triangle and direction 2
+   *   the order in the vertical direction (direction 1 is not used). For simplex
+   *   elements the order in direction 0 is used.
    * - Edges and faces have a single (isotropic) order.
    *
    * Orders are stored as bytes. Constructors and setters reject values outside
