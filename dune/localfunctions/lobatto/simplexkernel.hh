@@ -65,15 +65,24 @@ namespace Impl {
       }
     }
 
+    //! Maximal number of triangle bubbles, see \ref faceIndex
+    static constexpr std::size_t maxFaces = (pMax+1)*(pMax+2)/2;
+
     //! The triangle bubble `F_ij = E_i I_j^{2i}`
     Jet face (unsigned int i, unsigned int j) const
     {
-      return E_[i] * I_[offset_[i] + j - 1];
+      return E_[i] * I_[faceIndex(i, j)];
+    }
+
+    //! A distinct index `< maxFaces` of the pair `(i,j)`
+    std::size_t faceIndex (unsigned int i, unsigned int j) const
+    {
+      return offset_[i] + j - 1;
     }
 
   private:
     std::array<Jet, pMax+1> E_;                       // E_[i]
-    std::array<Jet, (pMax+1)*(pMax+2)/2> I_;          // I_[offset_[i] + (j-1)]
+    std::array<Jet, maxFaces> I_;                     // I_[offset_[i] + (j-1)]
     std::array<std::size_t, pMax+1> offset_;
   };
 
