@@ -189,7 +189,11 @@ namespace Impl {
           // polynomial order in each free direction
           std::array<unsigned int,3> p{};
           for (int k = 0; k < m; ++k) {
-            const auto requested = (c == 0) ? orders(0,0,interiorDirection(k)) : orders(i,c,0);
+            // interior: per direction of the element; quadrilateral faces: per oriented
+            // face direction; edges and triangle faces: a single order
+            const auto requested = (c == 0) ? orders(0,0,interiorDirection(k))
+                                 : (m == 2 && subType.isCube()) ? orders(i,c,k)
+                                 : orders(i,c,0);
             if (requested < 1 || requested > pMax)
               DUNE_THROW(Dune::RangeError, "Lobatto local basis: order " << requested << " of sub-entity (" << i
                 << "," << c << ") not in the supported range 1,...," << pMax);

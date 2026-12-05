@@ -493,9 +493,10 @@ using TraceReference = std::map<std::tuple<std::vector<int>,unsigned int,std::si
 
 // Evaluate the shape functions associated to the edges and faces of elements with all (or
 // every `stride`th) vertex numbering at test points defined by the global vertex ids, and
-// compare with the values in `reference`, or add them.
-template<class LFE>
-void collectTraces (TestSuite& t, unsigned int p, int stride, TraceReference& reference, std::size_t& comparisons)
+// compare with the values in `reference`, or add them. The orders are the same for all
+// numberings, face orders refer to the oriented faces.
+template<class LFE, class Orders>
+void collectTraces (TestSuite& t, const Orders& orders, int stride, TraceReference& reference, std::size_t& comparisons)
 {
   constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
   const GeometryType type = LFE::type();
@@ -509,7 +510,7 @@ void collectTraces (TestSuite& t, unsigned int p, int stride, TraceReference& re
 
   std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> values;
   for (const auto& ids : permutations(nVertices, stride)) {
-    LFE fe(p, orientationsFromIds<dim>(type, ids));
+    LFE fe(orders, orientationsFromIds<dim>(type, ids));
     const auto& coefficients = fe.localCoefficients();
 
     for (int c = 1; c < dim; ++c) {
@@ -575,7 +576,7 @@ void testTraceConsistency (TestSuite& testSuite, unsigned int p, int stride)
 
   TraceReference reference;
   std::size_t comparisons = 0;
-  collectTraces<LFE>(t, p, stride, reference, comparisons);
+  collectTraces<LFE>(t, LobattoHomogeneousOrders<dim>(p), stride, reference, comparisons);
   t.check(dim == 1 || p < 2 || comparisons > 0, "Nothing compared");
 
   testSuite.subTest(t);
@@ -588,11 +589,44 @@ void testTracesBetweenShapes (TestSuite& testSuite, unsigned int p)
   TestSuite t("traces between element shapes p=" + std::to_string(p));
   TraceReference reference;
   std::size_t comparisons = 0;
-  collectTraces<LobattoPrismLocalFiniteElement<double,double>>(t, p, 1, reference, comparisons);
+  const LobattoHomogeneousOrders<3> orders(p);
+  collectTraces<LobattoPrismLocalFiniteElement<double,double>>(t, orders, 1, reference, comparisons);
   const std::size_t prismOnly = comparisons;
-  collectTraces<LobattoSimplexLocalFiniteElement<double,double,3>>(t, p, 1, reference, comparisons);
-  collectTraces<LobattoCubeLocalFiniteElement<double,double,3>>(t, p, 37, reference, comparisons);
+  collectTraces<LobattoSimplexLocalFiniteElement<double,double,3>>(t, orders, 1, reference, comparisons);
+  collectTraces<LobattoCubeLocalFiniteElement<double,double,3>>(t, orders, 37, reference, comparisons);
   t.check(p < 2 || comparisons > prismOnly, "Nothing compared between shapes");
+  testSuite.subTest(t);
+}
+
+// Traces with anisotropic quadrilateral faces: the face orders refer to the oriented face,
+// so they are the same for all vertex numberings, and the traces of hexahedra and prisms
+// coincide on quadrilaterals.
+void testAnisotropicFaceTraces (TestSuite& testSuite)
+{
+  TestSuite t("traces with anisotropic faces");
+  using Hex = LobattoCubeLocalFiniteElement<double,double,3>;
+  using Prism = LobattoPrismLocalFiniteElement<double,double>;
+  for (auto [q0,q1] : {std::pair{2u,4u}, std::pair{4u,3u}}) {
+    TraceReference reference;
+    std::size_t comparisons = 0;
+    LobattoOrders<3> hexOrders(4u);
+    for (int i = 0; i < 6; ++i) {
+      hexOrders.set(i, 1, 0, q0);
+      hexOrders.set(i, 1, 1, q1);
+    }
+    LobattoOrders<3> prismOrders(4u);
+    const auto& prism = referenceElement<double,3>(GeometryTypes::prism);
+    for (int i = 0; i < prism.size(1); ++i) {
+      if (prism.type(i,1).isQuadrilateral()) {
+        prismOrders.set(i, 1, 0, q0);
+        prismOrders.set(i, 1, 1, q1);
+      }
+    }
+    collectTraces<Hex>(t, hexOrders, 37, reference, comparisons);
+    const std::size_t hexOnly = comparisons;
+    collectTraces<Prism>(t, prismOrders, 1, reference, comparisons);
+    t.check(hexOnly > 0 && comparisons > hexOnly, "Nothing compared");
+  }
   testSuite.subTest(t);
 }
 
@@ -700,6 +734,112 @@ void testPolynomialReproduction (TestSuite& testSuite, unsigned int maxOrder)
           << "p=" << p << ": interpolant " << fh << " != " << f(qp.position());
       }
     }
+  }
+
+  testSuite.subTest(t);
+}
+
+
+// Orders of an element with the anisotropic element orders `pe` (per axis of the reference
+// element), for the orientation given by `ids`: each edge and each oriented direction
+// V_0 -> V_k of a face gets the element order of the axis along which it extends (the
+// minimum over the axes for directions that are not parallel to an axis).
+template<int dim>
+LobattoOrders<dim> orientedOrders (GeometryType type, const std::array<unsigned int,dim>& pe, const std::vector<int>& ids)
+{
+  const auto& re = referenceElement<double,dim>(type);
+  auto orderAlong = [&](int u, int v) {
+    const auto xu = re.position(u, dim), xv = re.position(v, dim);
+    unsigned int q = 255;
+    for (int k = 0; k < dim; ++k)
+      if (xu[k] != xv[k])
+        q = std::min(q, pe[k]);
+    return q;
+  };
+  // vertices connected by an edge of the reference element
+  auto adjacent = [&](int u, int v) {
+    for (int i = 0; i < re.size(dim-1); ++i) {
+      const int a = re.subEntity(i,dim-1,0,dim), b = re.subEntity(i,dim-1,1,dim);
+      if ((a == u && b == v) || (a == v && b == u))
+        return true;
+    }
+    return false;
+  };
+
+  LobattoOrders<dim> orders;
+  for (int k = 0; k < dim; ++k)
+    orders.setInterior(k, pe[k]);
+  for (int c = 1; c < dim; ++c) {
+    for (int i = 0; i < re.size(c); ++i) {
+      std::vector<int> vertices;
+      for (int k = 0; k < re.size(i,c,dim); ++k)
+        vertices.push_back(re.subEntity(i,c,k,dim));
+      const auto byId = [&](int a, int b) { return ids[a] < ids[b]; };
+      const int A = *std::min_element(vertices.begin(), vertices.end(), byId);
+      std::vector<int> neighbors;
+      for (int v : vertices)
+        if (v != A && adjacent(A, v))
+          neighbors.push_back(v);
+      std::sort(neighbors.begin(), neighbors.end(), byId);
+      if (dim - c == 2 && re.type(i,c).isCube()) {
+        orders.set(i, c, 0, orderAlong(A, neighbors[0]));
+        orders.set(i, c, 1, orderAlong(A, neighbors[1]));
+      }
+      else {
+        unsigned int q = 255;
+        for (int v : neighbors)
+          q = std::min(q, orderAlong(A, v));
+        orders.set(i, c, q);
+      }
+    }
+  }
+  return orders;
+}
+
+// Check that the anisotropic polynomial space of the element orders `pe` is reproduced by
+// the interpolation, with the edge and face orders induced by `pe` for each orientation:
+// Q_{p_0,p_1,p_2} on hexahedra and P_{p_0}(T) x P_{p_2} on prisms
+template<class LFE>
+void testAnisotropicReproduction (TestSuite& testSuite, const std::array<unsigned int,3>& pe, int stride)
+{
+  constexpr int dim = 3;
+  const GeometryType type = LFE::type();
+  const int nVertices = referenceElement<double,dim>(type).size(dim);
+  TestSuite t("anisotropic reproduction " + shapeName(type) + " (" + std::to_string(pe[0]) + ","
+              + std::to_string(pe[1]) + "," + std::to_string(pe[2]) + ")");
+
+  // all monomials of the anisotropic polynomial space
+  std::vector<std::array<unsigned int,dim>> exponents;
+  for (unsigned int e2 = 0; e2 <= pe[2]; ++e2)
+    for (unsigned int e1 = 0; e1 <= pe[1]; ++e1)
+      for (unsigned int e0 = 0; e0 <= pe[0]; ++e0)
+        if (type.isCube() || e0 + e1 <= pe[0])
+          exponents.push_back({e0, e1, e2});
+
+  std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> values;
+  std::vector<double> coeffs;
+  for (const auto& ids : permutations(nVertices, stride)) {
+    const auto orders = orientedOrders<dim>(type, pe, ids);
+    LFE fe(orders, orientationsFromIds<dim>(type, ids));
+
+    // the dimension of the space spanned by the shape functions
+    t.check(fe.size() == exponents.size()) << "size " << fe.size() << " != " << exponents.size();
+
+    for (const auto& ex : exponents) {
+      auto f = [&](const FieldVector<double,dim>& x) {
+        return std::pow(x[0], ex[0]) * std::pow(x[1], ex[1]) * std::pow(x[2], ex[2]);
+      };
+      fe.localInterpolation().interpolate(f, coeffs);
+      for (const auto& qp : QuadratureRules<double,dim>::rule(type, 3)) {
+        fe.localBasis().evaluateFunction(qp.position(), values);
+        double fh = 0;
+        for (std::size_t j = 0; j < fe.size(); ++j)
+          fh += coeffs[j] * values[j][0];
+        t.check(almostEqual(fh, f(qp.position()), 1e-8))
+          << "x^(" << ex[0] << "," << ex[1] << "," << ex[2] << "): interpolant " << fh << " != " << f(qp.position());
+      }
+    }
+    t.check(testFE(fe, DisableNone, 2), "testFE");
   }
 
   testSuite.subTest(t);
@@ -1146,6 +1286,17 @@ void testOrderValidation (TestSuite& testSuite)
   orders.setInterior(1, 255);
   t.check(orders(0,0,1) == 255, "largest byte-sized order");
   t.checkThrow<RangeError>([&] { Quad{orders}; }, "representable order outside the basis range");
+
+  // two orders per face of a 3d element, stored independently of the other faces and edges
+  LobattoOrders<3> orders3(2);
+  orders3.set(5, 1, 0, 7);
+  orders3.set(5, 1, 1, 4);
+  orders3.set(4, 1, 6);
+  t.check(orders3(5,1,0) == 7 && orders3(5,1,1) == 4 && orders3(5,1) == 7, "directional face orders");
+  t.check(orders3(4,1,0) == 6 && orders3(4,1,1) == 6, "isotropic face setter sets both directions");
+  t.check(orders3(3,1,0) == 2 && orders3(3,1,1) == 2 && orders3(11,2) == 2, "other sub-entities unchanged");
+  t.check(orders3.max() == 7, "maximum includes the directional face orders");
+  t.checkThrow<RangeError>([&] { orders3.set(0, 1, 1, 0); }, "zero directional face order");
   testSuite.subTest(t);
 }
 
@@ -1398,6 +1549,15 @@ int main (int argc, char** argv)
   testEntityVertexOrder<Prism>(testSuite, 1);
   for (unsigned int p = 1; p <= 4; ++p)
     testTracesBetweenShapes(testSuite, p);
+
+  // anisotropic orders with the face orders in the oriented frame (step 3b)
+  testAnisotropicFaceTraces(testSuite);
+  using Hex3 = LobattoCubeLocalFiniteElement<double,double,3>;
+  testAnisotropicReproduction<Hex3>(testSuite, {2,3,4}, 997);
+  testAnisotropicReproduction<Hex3>(testSuite, {5,1,3}, 1999);
+  testAnisotropicReproduction<Prism>(testSuite, {2,2,5}, 23);
+  testAnisotropicReproduction<Prism>(testSuite, {5,5,2}, 23);
+  testAnisotropicReproduction<Prism>(testSuite, {4,4,1}, 41);
 
   // For hexahedra, only test a subset of the 8! vertex permutations
   testBoundaryVanishing<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 4, 401);

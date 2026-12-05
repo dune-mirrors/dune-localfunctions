@@ -106,6 +106,8 @@ namespace Impl {
     //! Construct a finite element with the same orders as `other` but a different orientation
     /**
      * This constructor is cheap, since the orientation-independent data is shared.
+     * Anisotropic orders of quadrilateral faces refer to the oriented faces (see
+     * \ref LobattoOrders), so they are kept in the frame of the new orientation.
      **/
     LobattoLocalFiniteElement (const LobattoLocalFiniteElement& other, const Orientations& orientations)
       : LobattoLocalFiniteElement(other.basis_.dataPtr(), orientations)

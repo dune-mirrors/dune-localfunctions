@@ -40,7 +40,15 @@ namespace Dune
    *   elements, direction 0 is the order in the plane of the triangle and direction 2
    *   the order in the vertical direction (direction 1 is not used). For simplex
    *   elements the order in direction 0 is used.
-   * - Edges and faces have a single (isotropic) order.
+   * - Edges have a single order. Triangle faces have a single order.
+   * - Quadrilateral faces (`dim == 3`, `c == 1`) have one order per direction
+   *   `k = 0,1` of the face, with respect to the globally oriented face: direction `k`
+   *   is the direction from the vertex `V_0` with the smallest global id to its
+   *   neighbor `V_{k+1}`, where `V_1` is the neighbor with the smaller global id (see
+   *   `Experimental::FaceOrientations`). Thus, anisotropic face orders refer to a
+   *   particular global orientation, and two elements sharing a face agree on them.
+   *   An element that is reoriented with the same orders keeps the face orders in the
+   *   new oriented frame.
    *
    * Orders are stored as bytes. Constructors and setters reject values outside
    * `1,...,255` before storing them. The finite element checks the supported range
@@ -61,6 +69,13 @@ namespace Dune
 
     // maximal number of sub-entities of a given codimension in a reference element
     static constexpr std::size_t maxSubEntities = (dim == 3) ? 12 : 4;
+
+    // number of stored directions of the sub-entities of codimension 0 < c < dim: two
+    // for the at most 6 faces of a 3d element, one otherwise
+    static constexpr unsigned int directions (int c)
+    {
+      return (dim == 3 && c == 1) ? 2 : 1;
+    }
 
   public:
     //! The dimension of the reference element
@@ -91,7 +106,9 @@ namespace Dune
 
     //! Return the order of the `i`th sub-entity of codimension `c` in direction `k`
     /**
-     * The direction `k` is only relevant for the element interior (`c == 0`).
+     * The direction `k` is relevant for the element interior (`c == 0`) and for the
+     * faces of 3d elements (`c == 1`, `k < 2`), see the class documentation. For
+     * triangle faces both directions have the same order.
      **/
     constexpr unsigned int operator() (unsigned int i, int c, unsigned int k = 0) const
     {
@@ -103,14 +120,14 @@ namespace Dune
         return orders_[0][k];
       }
       else {
-        assert(i < maxSubEntities);
-        return orders_[c][i];
+        assert(k < directions(c) && i * directions(c) < maxSubEntities);
+        return orders_[c][i * directions(c) + k];
       }
     }
 
     //! Set the order of the `i`th sub-entity of codimension `c` to `p`
     /**
-     * For `c == 0` the order is set in all directions.
+     * The order is set in all directions.
      **/
     constexpr void set (unsigned int i, int c, unsigned int p)
     {
@@ -121,10 +138,27 @@ namespace Dune
         for (int k = 0; k < dim; ++k)
           orders_[0][k] = order;
       }
+      else if (directions(c) == 2) {
+        assert(2*i+1 < maxSubEntities);
+        orders_[c][2*i] = order;
+        orders_[c][2*i+1] = order;
+      }
       else {
         assert(i < maxSubEntities);
         orders_[c][i] = order;
       }
+    }
+
+    //! Set the order of the `i`th sub-entity of codimension `0 < c < dim` in direction `k` to `p`
+    /**
+     * Only quadrilateral faces may have different orders in their two directions, see the
+     * class documentation. For all other sub-entities, set the same order in all directions.
+     **/
+    constexpr void set (unsigned int i, int c, unsigned int k, unsigned int p)
+    {
+      assert(0 < c && c < dim);
+      assert(k < directions(c) && i * directions(c) < maxSubEntities);
+      orders_[c][i * directions(c) + k] = Impl::checkedLobattoOrder(p);
     }
 
     //! Set the order of the element interior in direction `k` to `p`
@@ -150,7 +184,7 @@ namespace Dune
 
   private:
     // orders_[0][k]: interior order in direction k,
-    // orders_[c][i]: order of the i'th sub-entity of codim 0 < c < dim
+    // orders_[c][i*directions(c)+k]: order of the i'th sub-entity of codim 0 < c < dim in direction k
     std::array<std::array<std::uint8_t, maxSubEntities>, dim> orders_{};
   };
 
