@@ -12,9 +12,7 @@
 #include <cmath>
 #include <compare>
 #include <limits>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -26,6 +24,7 @@
 #include <dune/geometry/type.hh>
 
 #include <dune/localfunctions/common/rangecast.hh>
+#include <dune/localfunctions/lobatto/cache.hh>
 #include <dune/localfunctions/lobatto/localbasis.hh>
 #include <dune/localfunctions/lobatto/orders.hh>
 #include <dune/localfunctions/lobatto/orientation.hh>
@@ -346,7 +345,7 @@ namespace Impl {
     }
 
     using Basis = LobattoLocalBasis<D,R,id>;
-    const auto shapeData = std::make_shared<const typename Basis::Data>(orders);
+    const auto shapeData = Basis::Data::shared(orders);
     const Basis basis(shapeData, {});
     const auto& interior = shapeData->entities.back();
     assert(interior.codim == 0);
@@ -370,35 +369,7 @@ namespace Impl {
 
   // The key describes the reference entity. Its parent element and builder are immaterial.
   template<class D, class R>
-  class LobattoProjectionCache
-  {
-    using Data = LobattoProjectionData<D,R>;
-
-    struct Entry
-    {
-      std::once_flag initialized;
-      std::unique_ptr<const Data> data;
-    };
-
-  public:
-    template<class Compute>
-    static const Data& get (const LobattoProjectionKey& key, Compute&& compute)
-    {
-      auto& entry = findOrInsert(key);
-      std::call_once(entry.initialized, [&] { entry.data = compute(); });
-      return *entry.data;
-    }
-
-  private:
-    // Entries stay alive for the lifetime of the cache, including after a failed build.
-    static Entry& findOrInsert (const LobattoProjectionKey& key)
-    {
-      static std::mutex mutex;
-      static std::map<LobattoProjectionKey, Entry> cache;
-      std::lock_guard lock(mutex);
-      return cache.try_emplace(key).first->second;
-    }
-  };
+  using LobattoProjectionCache = LobattoCache<LobattoProjectionKey, LobattoProjectionData<D,R>>;
 
 
   /**
@@ -554,7 +525,7 @@ namespace Impl {
         LobattoProjectionKey key{projection, entity.type, {}, quadratureOrder};
         for (int k = 0; k < entity.dim; ++k)
           key.orders[k] = entity.order[k];
-        pd = &LobattoProjectionCache<D,R>::get(key, [&] { return compute(key); });
+        pd = LobattoProjectionCache<D,R>::get(key, [&] { return compute(key); }).get();
         slots_[e].store(pd, std::memory_order_release);
       }
       return *pd;

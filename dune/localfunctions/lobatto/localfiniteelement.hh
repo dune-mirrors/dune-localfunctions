@@ -104,7 +104,7 @@ namespace Impl {
     template<class Orders>
       requires requires(const Orders& o) { o(0u,0,0u); o.max(); }
     explicit LobattoLocalFiniteElement (const Orders& orders, const Orientations& orientations = {})
-      : LobattoLocalFiniteElement(std::make_shared<const Data>(orders), orientations)
+      : LobattoLocalFiniteElement(Data::shared(orders), orientations)
     {}
 
     //! Construct a finite element with the same orders as `other` but a different orientation

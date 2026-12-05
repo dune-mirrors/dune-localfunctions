@@ -1264,7 +1264,34 @@ void testProjectionCache (TestSuite& testSuite)
   const Quad quadrilateral(4);
   quadrilateral.localInterpolation().interpolate(smoothFunction<2>, coefficients);
   const auto& fromQuadrilateral = Cache::get(edge, [&] { return buildEdge(); });
-  t.check(builds == 0 && &fromTriangle == &fromQuadrilateral, "edge data are shared across parent shapes and builders");
+  t.check(builds == 0 && fromTriangle == fromQuadrilateral, "edge data are shared across parent shapes and builders");
+  testSuite.subTest(t);
+}
+
+// Elements with the same orders share their shape data, independently of the type that
+// stores the orders and of orders that the element does not read.
+void testShapeDataCache (TestSuite& testSuite)
+{
+  TestSuite t("Lobatto shape data cache");
+  using Hex = LobattoCubeLocalFiniteElement<double,double,3>;
+  using Tet = LobattoSimplexLocalFiniteElement<double,double,3>;
+  auto data = [](const auto& fe) { return fe.localBasis().dataPtr().get(); };
+
+  const Hex hex(3);
+  t.check(data(hex) == data(Hex(3)), "same homogeneous order");
+  t.check(data(hex) == data(Hex(LobattoOrders<3>(3))), "homogeneous and general orders");
+  t.check(data(hex) != data(Hex(4)), "different orders");
+
+  LobattoOrders<3> anisotropic(3);
+  anisotropic.set(2, 1, 1, 5);
+  const Hex hexA(anisotropic);
+  t.check(data(hexA) != data(hex), "different directional face order");
+  t.check(data(hexA) == data(Hex(anisotropic)), "same directional face orders");
+
+  // a triangle face reads only the first direction
+  LobattoOrders<3> tetOrders(3);
+  tetOrders.set(1, 1, 1, 5);
+  t.check(data(Tet(3)) == data(Tet(tetOrders)), "unused directional order of a triangle face");
   testSuite.subTest(t);
 }
 
@@ -1886,6 +1913,7 @@ int main (int argc, char** argv)
   TestSuite testSuite;
 
   testProjectionCache(testSuite);
+  testShapeDataCache(testSuite);
   testOrderValidation(testSuite);
   testModeOrdering(testSuite);
 

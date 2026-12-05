@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-GPL-2.0-only-with-DUNE-exception
 
 install(FILES
+  cache.hh
   cubekernel.hh
   jet.hh
   localbasis.hh

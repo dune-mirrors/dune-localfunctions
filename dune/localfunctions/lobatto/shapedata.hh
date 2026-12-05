@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <numeric>
 #include <type_traits>
 #include <vector>
@@ -21,6 +23,7 @@
 #include <dune/geometry/type.hh>
 
 #include <dune/localfunctions/common/localkey.hh>
+#include <dune/localfunctions/lobatto/cache.hh>
 #include <dune/localfunctions/lobatto/lobatto1d.hh>
 
 namespace Dune {
@@ -175,12 +178,39 @@ namespace Impl {
     std::vector<LocalKey> localKeys;
     unsigned int maxOrder = 1;
 
+    //! Construct the shape data for the orders, see \ref LobattoOrders for the interface of `Orders`
     template<class Orders>
     explicit LobattoShapeData (const Orders& orders)
+      : LobattoShapeData(ordersPerDirection(orders))
+    {}
+
+    /**
+     * \brief The shape data for the orders, shared with all other users of the same orders
+     *
+     * The shape data is cached globally (see \ref LobattoCache) with the orders per free
+     * direction of all sub-entities as key, so that only the orders that are actually used
+     * distinguish two `Orders` objects.
+     */
+    template<class Orders>
+    static std::shared_ptr<const LobattoShapeData> shared (const Orders& orders)
+    {
+      const auto key = ordersPerDirection(orders);
+      return LobattoCache<OrdersPerDirection, LobattoShapeData>::get(key, [&] {
+        return std::make_shared<const LobattoShapeData>(key);
+      });
+    }
+
+    // The orders per free direction of all sub-entities, in the order of the traversal
+    // of the sub-entities in the constructor
+    using OrdersPerDirection = std::vector<unsigned int>;
+
+    // Construct the shape data from the orders per free direction of all sub-entities
+    explicit LobattoShapeData (const OrdersPerDirection& orders)
     {
       constexpr unsigned int pMax = LobattoPolynomials<double>::maxOrder;
       const auto& re = referenceElement<double,dim>(type());
 
+      auto nextOrder = orders.begin();
       for (int c = dim; c >= 0; --c) {
         for (int i = 0; i < re.size(c); ++i) {
           const int m = dim - c;
@@ -189,11 +219,8 @@ namespace Impl {
           // polynomial order in each free direction
           std::array<unsigned int,3> p{};
           for (int k = 0; k < m; ++k) {
-            // interior: per direction of the element; quadrilateral faces: per oriented
-            // face direction; edges and triangle faces: a single order
-            const auto requested = (c == 0) ? orders(0,0,interiorDirection(k))
-                                 : (m == 2 && subType.isCube()) ? orders(i,c,k)
-                                 : orders(i,c,0);
+            assert(nextOrder != orders.end());
+            const auto requested = *nextOrder++;
             if (requested < 1 || requested > pMax)
               DUNE_THROW(Dune::RangeError, "Lobatto local basis: order " << requested << " of sub-entity (" << i
                 << "," << c << ") not in the supported range 1,...," << pMax);
@@ -259,6 +286,27 @@ namespace Impl {
     static constexpr GeometryType type ()
     {
       return id;
+    }
+
+    // The orders that the shape data reads from `orders`, see OrdersPerDirection: the interior
+    // orders per direction of the element, two orders of quadrilateral faces (per oriented face
+    // direction), and a single order of edges and triangle faces
+    template<class Orders>
+    static OrdersPerDirection ordersPerDirection (const Orders& orders)
+    {
+      const auto& re = referenceElement<double,dim>(type());
+      OrdersPerDirection result;
+      for (int c = dim; c >= 0; --c) {
+        for (int i = 0; i < re.size(c); ++i) {
+          const int m = dim - c;
+          const bool quadrilateral = m == 2 && re.type(i,c).isCube();
+          for (int k = 0; k < m; ++k)
+            result.push_back((c == 0) ? orders(0,0,interiorDirection(k))
+                             : quadrilateral ? orders(i,c,k)
+                             : orders(i,c,0));
+        }
+      }
+      return result;
     }
 
     unsigned int size () const
