@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cmath>
 #include <compare>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,7 @@
 #include <dune/localfunctions/lobatto/localbasis.hh>
 #include <dune/localfunctions/lobatto/orders.hh>
 #include <dune/localfunctions/lobatto/orientation.hh>
+#include <dune/localfunctions/lobatto/points.hh>
 
 namespace Dune {
 namespace Impl {
@@ -36,7 +38,8 @@ namespace Impl {
   enum class LobattoProjection
   {
     L2,         //!< L2 projection
-    H1Seminorm  //!< projection w.r.t. the H1 seminorm
+    H1Seminorm, //!< projection w.r.t. the H1 seminorm
+    Sampling    //!< collocation at the sample points, see lobattoInteriorPoints
   };
 
   // Key of the orientation independent projection data of a sub-entity
@@ -64,6 +67,9 @@ namespace Impl {
    * - L2:          `b_l = sum_q weights[q] r(x_q) psi_l(x_q)`,
    * - H1 seminorm: `b_l = sum_q rhsWeights[q*size+l] r(x_q)`.
    *
+   * For the sampling projection, the coefficients are `V^{-1} b` with `b_q = r(x_q)` and the
+   * collocation matrix `V_{ql} = psi_l(x_q)` at the `size` sample points.
+   *
    * The `points` are given in the coordinates of the reference element of the sub-entity.
    */
   template<class D, class R>
@@ -73,11 +79,16 @@ namespace Impl {
     std::vector<std::array<D,3>> points;        // quadrature points
     std::vector<D> weights;                     // quadrature weights (L2)
     std::vector<R> rhsWeights;                  // weights of the right-hand side (H1 seminorm)
-    std::vector<R> factor;                      // Cholesky factor of the Gram matrix G, row major
+    std::vector<R> factor;                      // Cholesky factor of G, or R of the QR decomposition of V, row major
+    std::vector<R> householder;                 // Householder vectors of the QR decomposition, row k for step k
+    std::vector<R> beta;                        // their scaling factors
+    std::vector<unsigned int> permutation;      // column permutation of the QR decomposition
 
-    // Solve `G x = b` in place
+    // Solve `G x = b` or `V x = b` in place
     void solve (std::vector<R>& b) const
     {
+      if (!permutation.empty())
+        return solveQR(b);
       const unsigned int n = size;
       for (unsigned int i = 0; i < n; ++i) {
         R t = b[i];
@@ -113,6 +124,106 @@ namespace Impl {
         }
       }
       factor = std::move(G);
+    }
+
+    // Compute the QR decomposition with column pivoting `V P = Q R` of the square matrix `V`
+    // (row major) by Householder reflections. Throws if `V` is numerically singular.
+    void factorizeQR (std::vector<R> V)
+    {
+      using std::abs;
+      using std::sqrt;
+      const unsigned int n = size;
+      householder.assign(n*n, R(0));
+      beta.assign(n, R(0));
+      permutation.resize(n);
+      for (unsigned int j = 0; j < n; ++j)
+        permutation[j] = j;
+
+      for (unsigned int k = 0; k < n; ++k) {
+        // pivot: the remaining column of largest norm
+        unsigned int pivot = k;
+        R maxNorm(-1);
+        for (unsigned int j = k; j < n; ++j) {
+          R norm(0);
+          for (unsigned int i = k; i < n; ++i)
+            norm += V[i*n+j] * V[i*n+j];
+          if (norm > maxNorm) {
+            maxNorm = norm;
+            pivot = j;
+          }
+        }
+        if (pivot != k) {
+          for (unsigned int i = 0; i < n; ++i)
+            std::swap(V[i*n+k], V[i*n+pivot]);
+          std::swap(permutation[k], permutation[pivot]);
+        }
+
+        // reflection v = x - alpha e_1 with alpha = -sign(x_0) |x|
+        const R norm = sqrt(maxNorm);
+        const R alpha = V[k*n+k] > R(0) ? -norm : norm;
+        R* v = &householder[k*n];
+        for (unsigned int i = k; i < n; ++i)
+          v[i] = V[i*n+k];
+        v[k] -= alpha;
+        R vv(0);
+        for (unsigned int i = k; i < n; ++i)
+          vv += v[i] * v[i];
+        beta[k] = vv > R(0) ? R(2) / vv : R(0);
+
+        // apply to the remaining columns
+        V[k*n+k] = alpha;
+        for (unsigned int i = k+1; i < n; ++i)
+          V[i*n+k] = R(0);
+        for (unsigned int j = k+1; j < n; ++j) {
+          R t(0);
+          for (unsigned int i = k; i < n; ++i)
+            t += v[i] * V[i*n+j];
+          t *= beta[k];
+          for (unsigned int i = k; i < n; ++i)
+            V[i*n+j] -= t * v[i];
+        }
+      }
+
+      // rank check: the diagonal of R is non-increasing in magnitude
+      const R tolerance = R(100 * n) * std::numeric_limits<R>::epsilon() * abs(V[0]);
+      if (n > 0 && !(abs(V[(n-1)*n+(n-1)]) > tolerance))
+        DUNE_THROW(MathError, "Lobatto interpolation: the sampling matrix is numerically singular");
+      factor = std::move(V);
+    }
+
+    // The ratio of the largest and the smallest diagonal entry of R in the QR decomposition,
+    // a lower bound of the condition number of V
+    R diagonalRatio () const
+    {
+      using std::abs;
+      const unsigned int n = size;
+      return n == 0 ? R(1) : abs(factor[0]) / abs(factor[(n-1)*n+(n-1)]);
+    }
+
+  private:
+    void solveQR (std::vector<R>& b) const
+    {
+      const unsigned int n = size;
+      // b <- Q^T b
+      for (unsigned int k = 0; k < n; ++k) {
+        const R* v = &householder[k*n];
+        R t(0);
+        for (unsigned int i = k; i < n; ++i)
+          t += v[i] * b[i];
+        t *= beta[k];
+        for (unsigned int i = k; i < n; ++i)
+          b[i] -= t * v[i];
+      }
+      // R y = b, x = P y
+      std::vector<R> y(n);
+      for (unsigned int i = n; i-- > 0;) {
+        R t = b[i];
+        for (unsigned int k = i+1; k < n; ++k)
+          t -= factor[i*n+k] * y[k];
+        y[i] = t / factor[i*n+i];
+      }
+      for (unsigned int j = 0; j < n; ++j)
+        b[permutation[j]] = y[j];
     }
   };
 
@@ -197,6 +308,26 @@ namespace Impl {
     }
   }
 
+  template<class Basis, class D, class R>
+  void lobattoAssembleSampling (const Basis& basis, GeometryType type, const std::array<unsigned int,3>& orders,
+                                LobattoProjectionData<D,R>& data, std::vector<R>& matrix)
+  {
+    constexpr int dim = Basis::Traits::dimDomain;
+    const unsigned int n = data.size;
+    data.points = lobattoInteriorPoints<D>(type, orders);
+    if (data.points.size() != n)
+      DUNE_THROW(Exception, "Lobatto interpolation: " << data.points.size() << " sample points for "
+        << n << " shape functions on " << type);
+    for (unsigned int q = 0; q < n; ++q) {
+      FieldVector<D,dim> x;
+      std::copy(data.points[q].begin(), data.points[q].begin()+dim, x.begin());
+      basis.template forEachInteriorMode<0>(x, [&](unsigned int k, const auto& jet) {
+        assert(k < n);
+        matrix[q*n+k] = jet.v;
+      });
+    }
+  }
+
   // Compute the projection using the bubble modes of a standalone reference entity.
   template<class D, class R, GeometryType::Id id>
   std::unique_ptr<const LobattoProjectionData<D,R>> lobattoComputeProjectionData (const LobattoProjectionKey& key)
@@ -223,6 +354,11 @@ namespace Impl {
     auto data = std::make_unique<LobattoProjectionData<D,R>>();
     data->size = interior.size;
     std::vector<R> gram(interior.size * interior.size, R(0));
+    if (key.projection == LobattoProjection::Sampling) {
+      lobattoAssembleSampling(basis, type, key.orders, *data, gram);
+      data->factorizeQR(std::move(gram));
+      return data;
+    }
     const auto& rule = QuadratureRules<D,dim>::rule(type, key.quadratureOrder);
     if (key.projection == LobattoProjection::L2)
       lobattoAssembleL2Projection(basis, rule, *data, gram);
@@ -281,6 +417,14 @@ namespace Impl {
    *   `int_S grad r . grad psi = - int_S r Laplace(psi) + int_{boundary S} r d_nu psi`.
    *   This is the projection-based interpolation of Šolín et al., Section 3.1, which uses
    *   the H1 seminorm also on edges (instead of the H^{1/2}_{00} norm).
+   *
+   * - `LobattoProjection::Sampling`: interpolation at the sample points of the sub-entity
+   *   (see \ref lobattoInteriorPoints), i.e., the residual is matched at these points by
+   *   solving with the collocation matrix of the shape functions of the sub-entity. The
+   *   interpolant equals `f` at all sample points of the element, see
+   *   \ref lobattoInterpolationPoints. For the full spaces `Q_p` (cubes) and `P_p`
+   *   (simplices) of uniform order, this is the polynomial of nodal interpolation at
+   *   the Gauss-Lobatto tensor grid and at the simplex point set, respectively.
    *
    * The L2 projection is a variant of this scheme that is cheaper to set up.
    *
@@ -361,7 +505,9 @@ namespace Impl {
       for (std::size_t q = 0; q < pd.points.size(); ++q) {
         const Domain x = embedding.global(pd.points[q]);
         const R residual = sampleResidual(e, x, f, out, values);
-        if constexpr(projection == LobattoProjection::L2) {
+        if constexpr(projection == LobattoProjection::Sampling)
+          rhs[q] = residual;
+        else if constexpr(projection == LobattoProjection::L2) {
           const R weighted = pd.weights[q] * residual;
           for (auto k : entity.functionIndices())
             rhs[k - entity.offset] += weighted * values[k][0];
@@ -403,7 +549,9 @@ namespace Impl {
       const ProjectionData* pd = slots_[e].load(std::memory_order_acquire);
       if (!pd) {
         const auto& entity = localBasis_.data().entities[e];
-        LobattoProjectionKey key{projection, entity.type, {}, 2*int(localBasis_.data().maxOrder)};
+        // the sample points do not depend on a quadrature order
+        const int quadratureOrder = projection == LobattoProjection::Sampling ? 0 : 2*int(localBasis_.data().maxOrder);
+        LobattoProjectionKey key{projection, entity.type, {}, quadratureOrder};
         for (int k = 0; k < entity.dim; ++k)
           key.orders[k] = entity.order[k];
         pd = &LobattoProjectionCache<D,R>::get(key, [&] { return compute(key); });
@@ -452,6 +600,18 @@ struct LobattoH1SeminormInterpolation
 {
   template<class LocalBasis>
   using LocalInterpolation = Impl::LobattoLocalInterpolation<LocalBasis, Impl::LobattoProjection::H1Seminorm>;
+};
+
+/**
+ * \brief Interpolation policy of the Lobatto elements: hierarchical interpolation at sample points
+ *
+ * The interpolant matches the function at the points of `interpolationPoints()` of the
+ * finite element. See \ref Impl::LobattoLocalInterpolation and \ref Impl::lobattoInteriorPoints.
+ */
+struct LobattoSamplingInterpolation
+{
+  template<class LocalBasis>
+  using LocalInterpolation = Impl::LobattoLocalInterpolation<LocalBasis, Impl::LobattoProjection::Sampling>;
 };
 
 } // end namespace Dune

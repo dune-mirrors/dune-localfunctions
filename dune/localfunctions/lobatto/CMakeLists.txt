@@ -10,6 +10,7 @@ install(FILES
   lobatto1d.hh
   orders.hh
   orientation.hh
+  points.hh
   prismkernel.hh
   shapedata.hh
   simplexkernel.hh

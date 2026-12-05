@@ -11,5 +11,6 @@
 
 #include <dune/localfunctions/lobatto/localfiniteelement.hh>
 #include <dune/localfunctions/lobatto/orders.hh>
+#include <dune/localfunctions/lobatto/points.hh>
 
 #endif // DUNE_LOCALFUNCTIONS_LOBATTO_HH

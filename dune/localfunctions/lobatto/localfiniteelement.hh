@@ -8,6 +8,9 @@
 #include <cstddef>
 #include <memory>
 #include <utility>
+#include <vector>
+
+#include <dune/common/fvector.hh>
 
 #include <dune/geometry/type.hh>
 
@@ -17,6 +20,7 @@
 #include <dune/localfunctions/lobatto/localbasis.hh>
 #include <dune/localfunctions/lobatto/localinterpolation.hh>
 #include <dune/localfunctions/lobatto/orders.hh>
+#include <dune/localfunctions/lobatto/points.hh>
 
 namespace Dune {
 namespace Impl {
@@ -131,6 +135,26 @@ namespace Impl {
       return interpolation_;
     }
 
+    /**
+     * \brief The sample points of the element in the coordinates of the reference element
+     *
+     * There is one point per shape function. Point `j` belongs to the same sub-entity as
+     * shape function `j` (see `localCoefficients()`), so the points of a sub-entity are
+     * those with its local keys. They are the vertices, and on edges, faces, and the
+     * interior the Gauss-Lobatto points (cube directions) and the interior barycentric
+     * lattice points (simplices) of the orders of the sub-entity, see
+     * \ref Impl::lobattoInteriorPoints. The points on a sub-entity are placed with respect
+     * to its global orientation, so neighboring elements have the same points on it, in
+     * the same order.
+     *
+     * The points do not depend on the interpolation policy. With
+     * \ref LobattoSamplingInterpolation, the interpolant matches the function at these points.
+     */
+    std::vector<FieldVector<typename Traits::LocalBasisType::Traits::DomainFieldType,dim>> interpolationPoints () const
+    {
+      return Impl::lobattoInterpolationPoints<typename Traits::LocalBasisType::Traits::DomainFieldType>(basis_);
+    }
+
     //! The number of shape functions
     std::size_t size () const
     {
@@ -166,7 +190,7 @@ namespace Impl {
  * \tparam D              Type used for domain coordinates
  * \tparam R              Type used for function values
  * \tparam dim            Dimension of the reference cube
- * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation or \ref LobattoH1SeminormInterpolation
+ * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation, \ref LobattoH1SeminormInterpolation or \ref LobattoSamplingInterpolation
  */
 template<class D, class R, int dim, class Interpolation = LobattoL2Interpolation>
 using LobattoCubeLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,Impl::lobattoGeometryId(GeometryTypes::cube(dim)),Interpolation>;
@@ -179,7 +203,7 @@ using LobattoCubeLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,Impl::
  * \tparam D              Type used for domain coordinates
  * \tparam R              Type used for function values
  * \tparam dim            Dimension of the reference simplex
- * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation or \ref LobattoH1SeminormInterpolation
+ * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation, \ref LobattoH1SeminormInterpolation or \ref LobattoSamplingInterpolation
  */
 template<class D, class R, int dim, class Interpolation = LobattoL2Interpolation>
 using LobattoSimplexLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,Impl::lobattoGeometryId(GeometryTypes::simplex(dim)),Interpolation>;
@@ -194,7 +218,7 @@ using LobattoSimplexLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,Imp
  *
  * \tparam D              Type used for domain coordinates
  * \tparam R              Type used for function values
- * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation or \ref LobattoH1SeminormInterpolation
+ * \tparam Interpolation  Interpolation policy, \ref LobattoL2Interpolation, \ref LobattoH1SeminormInterpolation or \ref LobattoSamplingInterpolation
  */
 template<class D, class R, class Interpolation = LobattoL2Interpolation>
 using LobattoPrismLocalFiniteElement = Impl::LobattoLocalFiniteElement<D,R,GeometryTypes::prism,Interpolation>;

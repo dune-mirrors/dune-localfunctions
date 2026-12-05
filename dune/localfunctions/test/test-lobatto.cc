@@ -1499,6 +1499,376 @@ void testH1Interpolation (TestSuite& testSuite, unsigned int maxOrder, const std
 }
 
 
+// Gauss-Lobatto points: end points, symmetry, order, roots of P_{p-1}^{(1,1)}, and
+// agreement with the Gauss-Lobatto quadrature of dune-geometry
+template<class R>
+void testGaussLobattoPoints (TestSuite& testSuite)
+{
+  TestSuite t("Gauss-Lobatto points " + className<R>());
+  using std::abs;
+  const R eps = std::numeric_limits<R>::epsilon();
+  t.checkThrow<RangeError>([] { gaussLobattoPoints<R>(0); }, "order 0");
+
+  for (unsigned int p = 1; p <= 64; ++p) {
+    const auto y = gaussLobattoPoints<R>(p);
+    t.check(y.size() == p+1) << "p=" << p << ": " << y.size() << " points";
+    t.check(y.front() == R(0) && y.back() == R(1)) << "p=" << p << ": end points";
+    for (unsigned int k = 0; k < p; ++k)
+      t.check(y[k] < y[k+1]) << "p=" << p << ": not sorted at " << k;
+    for (unsigned int k = 0; 2*k <= p; ++k)
+      t.check(y[p-k] == R(1) - y[k]) << "p=" << p << ": not symmetric at " << k;
+
+    // the interior points are roots of P_p', with the reference computed in long double
+    std::vector<std::array<long double,2>> jacobi(p);
+    for (unsigned int k = 1; k < p; ++k) {
+      const long double s = 2*(long double)(y[k]) - 1;
+      Impl::LobattoPolynomials<long double>::evaluateJacobi<1>(p-1, 1, 1, s, jacobi);
+      // distance to the root by one Newton step
+      const long double distance = std::abs(jacobi[p-1][0] / jacobi[p-1][1]) / 2;
+      t.check(distance <= 4 * (long double)(eps))
+        << "p=" << p << " point " << k << ": distance to the root " << distance;
+    }
+
+    if constexpr(std::is_same_v<R,double>) {
+      if (2*int(p)-1 <= QuadratureRules<double,1>::maxOrder(GeometryTypes::line, QuadratureType::GaussLobatto)) {
+        const auto& rule = QuadratureRules<double,1>::rule(GeometryTypes::line, 2*p-1, QuadratureType::GaussLobatto);
+        std::vector<double> positions;
+        for (const auto& qp : rule)
+          positions.push_back(qp.position()[0]);
+        std::sort(positions.begin(), positions.end());
+        t.check(positions.size() == p+1) << "p=" << p << ": quadrature with " << positions.size() << " points";
+        for (std::size_t k = 0; k < std::min(positions.size(), y.size()); ++k)
+          t.check(std::abs(positions[k] - y[k]) <= 4e-15)
+            << "p=" << p << " point " << k << ": " << y[k] << " != " << positions[k] << " (quadrature)";
+      }
+    }
+  }
+  testSuite.subTest(t);
+}
+
+
+// Number, position and uniqueness of the interpolation points: point j lies in the interior
+// of the sub-entity of shape function j, i.e., exactly the vertex functions of the vertices
+// of this sub-entity are positive at the point.
+template<class LFE>
+void checkInterpolationPoints (TestSuite& t, const LFE& fe, const std::string& context)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const auto& re = referenceElement<double,dim>(type);
+  const int nVertices = re.size(dim);
+
+  const auto points = fe.interpolationPoints();
+  t.check(points.size() == fe.size()) << context << ": " << points.size() << " points for " << fe.size() << " functions";
+  for (std::size_t j = 0; j < points.size() && j < fe.size(); ++j) {
+    const auto& lk = fe.localCoefficients().localKey(j);
+    std::vector<bool> inSubEntity(nVertices, false);
+    for (int k = 0; k < re.size(lk.subEntity(), lk.codim(), dim); ++k)
+      inSubEntity[re.subEntity(lk.subEntity(), lk.codim(), k, dim)] = true;
+    const auto N = vertexFunctions<dim>(type, points[j]);
+    for (int v = 0; v < nVertices; ++v)
+      t.check(inSubEntity[v] ? N[v] > 1e-12 : std::abs(N[v]) <= 1e-14)
+        << context << ": point " << j << " (" << lk << ") at " << points[j] << ", vertex function " << v << " = " << N[v];
+  }
+  for (std::size_t i = 0; i < points.size(); ++i)
+    for (std::size_t j = i+1; j < points.size(); ++j)
+      t.check((points[i] - points[j]).two_norm() > 1e-8) << context << ": points " << i << " and " << j << " coincide";
+}
+
+template<class LFE>
+void testInterpolationPoints (TestSuite& testSuite, unsigned int maxOrder, int stride)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const auto& re = referenceElement<double,dim>(type);
+  const int nVertices = re.size(dim);
+  TestSuite t("interpolation points " + shapeName(type));
+
+  for (unsigned int p = 1; p <= maxOrder; ++p) {
+    for (const auto& ids : permutations(nVertices, stride)) {
+      LFE fe(p, orientationsFromIds<dim>(type, ids));
+      checkInterpolationPoints(t, fe, "p=" + std::to_string(p));
+
+      // documented order of the interior points: first direction fastest
+      if (p >= 2 && !type.isPrism()) {
+        std::vector<FieldVector<double,dim>> interiorPoints, expected;
+        const auto all = fe.interpolationPoints();
+        for (std::size_t j = 0; j < all.size(); ++j)
+          if (fe.localCoefficients().localKey(j).codim() == 0)
+            interiorPoints.push_back(all[j]);
+        const auto gl1 = gaussLobattoPoints<double>(p);
+        std::array<unsigned int,dim> i;
+        i.fill(1);
+        while (true) {
+          FieldVector<double,dim> x;
+          unsigned int sum = 0;
+          for (int k = 0; k < dim; ++k) {
+            x[k] = type.isCube() ? gl1[i[k]] : double(i[k])/p;
+            sum += i[k];
+          }
+          if (type.isCube() || sum <= p-1)
+            expected.push_back(x);
+          int k = 0;
+          for (; k < dim; ++k) {
+            if (++i[k] <= p-1) break;
+            i[k] = 1;
+          }
+          if (k == dim) break;
+        }
+        bool equal = interiorPoints.size() == expected.size();
+        for (std::size_t j = 0; equal && j < expected.size(); ++j)
+          equal = (interiorPoints[j] - expected[j]).two_norm() <= 1e-14;
+        t.check(equal) << "p=" << p << ": interior points not in the documented order";
+      }
+
+      // edge points at the Gauss-Lobatto points, simplex interior points on the lattice a/p
+      const auto gl = gaussLobattoPoints<double>(p);
+      const auto points = fe.interpolationPoints();
+      for (std::size_t j = 0; j < points.size(); ++j) {
+        const auto& lk = fe.localCoefficients().localKey(j);
+        const auto N = vertexFunctions<dim>(type, points[j]);
+        if (int(lk.codim()) == dim-1 && dim > 1) {
+          const double y = N[re.subEntity(lk.subEntity(), lk.codim(), 0, dim)];
+          t.check(std::any_of(gl.begin(), gl.end(), [&](double g) { return std::abs(g - y) <= 1e-14; }))
+            << "p=" << p << ": edge point " << points[j] << " is not a Gauss-Lobatto point";
+        }
+        if (lk.codim() == 0 && type.isSimplex() && dim > 1) {
+          for (double lambda : N)
+            t.check(std::abs(lambda*p - std::round(lambda*p)) <= 1e-12 && std::round(lambda*p) >= 1)
+              << "p=" << p << ": interior point " << points[j] << " is not an interior lattice point";
+        }
+      }
+
+      // the full Gauss-Lobatto tensor grid on cubes of uniform order
+      if (type.isCube()) {
+        const auto y = gaussLobattoPoints<double>(p);
+        auto points = fe.interpolationPoints();
+        const auto less = [](const auto& a, const auto& b) {
+          return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
+            [](double u, double v) { return u < v - 1e-12; });
+        };
+        std::sort(points.begin(), points.end(), less);
+        std::vector<FieldVector<double,dim>> grid;
+        std::array<unsigned int,dim> i{};
+        while (true) {
+          FieldVector<double,dim> x;
+          for (int k = 0; k < dim; ++k)
+            x[k] = y[i[k]];
+          grid.push_back(x);
+          int k = 0;
+          for (; k < dim; ++k) {
+            if (++i[k] <= p) break;
+            i[k] = 0;
+          }
+          if (k == dim) break;
+        }
+        std::sort(grid.begin(), grid.end(), less);
+        bool equal = points.size() == grid.size();
+        for (std::size_t j = 0; equal && j < grid.size(); ++j)
+          equal = (points[j] - grid[j]).two_norm() <= 1e-14;
+        t.check(equal) << "p=" << p << ": not the Gauss-Lobatto tensor grid";
+      }
+    }
+  }
+
+  // variable orders
+  if constexpr(dim > 1) {
+    for (unsigned int p = 2; p <= std::min(maxOrder,5u); ++p) {
+      LobattoOrders<dim> orders(p);
+      for (int c = 1; c < dim; ++c)
+        for (int i = 0; i < re.size(c); ++i)
+          orders.set(i, c, 1 + (i + c + p) % (p + 1));
+      if (!type.isSimplex())
+        for (int k = 0; k < dim; ++k)
+          orders.setInterior(k, 1 + (k + p) % (p + 2));
+      for (const auto& ids : permutations(nVertices, 3*stride)) {
+        LFE fe(orders, orientationsFromIds<dim>(type, ids));
+        checkInterpolationPoints(t, fe, "variable orders p=" + std::to_string(p));
+      }
+    }
+  }
+
+  testSuite.subTest(t);
+}
+
+
+// Physical position of the reference point x of an element whose vertex v has the global id
+// ids[v]: the vertex with id i is placed at a fixed position depending on i only. On a
+// sub-entity, the position only depends on the ids of its vertices.
+template<int dim>
+FieldVector<double,3> physicalPosition (GeometryType type, const std::vector<int>& ids, const FieldVector<double,dim>& x)
+{
+  const auto N = vertexFunctions<dim>(type, x);
+  FieldVector<double,3> y(0.0);
+  for (std::size_t v = 0; v < N.size(); ++v) {
+    const int i = ids[v];
+    y.axpy(N[v], FieldVector<double,3>{std::sin(1.3*i + 0.2), std::cos(2.1*i + 0.5), std::sin(0.7*i*i + 1.1)});
+  }
+  return y;
+}
+
+// The interpolation points of edges and faces, at the physical positions, for elements with
+// all (or every `stride`th) vertex numbering: (sorted ids of the sub-entity) -> points in order.
+using PointReference = std::map<std::vector<int>, std::vector<FieldVector<double,3>>>;
+
+template<class LFE, class Orders>
+void collectPoints (TestSuite& t, const Orders& orders, int stride, PointReference& reference, std::size_t& comparisons)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const auto& re = referenceElement<double,dim>(type);
+  for (const auto& ids : permutations(re.size(dim), stride)) {
+    LFE fe(orders, orientationsFromIds<dim>(type, ids));
+    const auto points = fe.interpolationPoints();
+    for (int c = 1; c < dim; ++c) {
+      for (int i = 0; i < re.size(c); ++i) {
+        std::vector<int> key;
+        for (int k = 0; k < re.size(i,c,dim); ++k)
+          key.push_back(ids[re.subEntity(i,c,k,dim)]);
+        std::sort(key.begin(), key.end());
+        // as in collectTraces, distinguish quadrilaterals with the same vertex ids but a
+        // different adjacency by the id of the vertex diagonal to the smallest id
+        if (re.type(i,c).isQuadrilateral()) {
+          int a = 0;
+          while (ids[re.subEntity(i,c,a,dim)] != key[0]) ++a;
+          key.push_back(ids[re.subEntity(i,c,3-a,dim)]);
+        }
+        std::vector<FieldVector<double,3>> entityPoints;
+        for (std::size_t j = 0; j < fe.size(); ++j) {
+          const auto& lk = fe.localCoefficients().localKey(j);
+          if (int(lk.codim()) == c && int(lk.subEntity()) == i)
+            entityPoints.push_back(physicalPosition<dim>(type, ids, points[j]));
+        }
+        auto [it,inserted] = reference.try_emplace(key, entityPoints);
+        if (!inserted) {
+          ++comparisons;
+          bool equal = it->second.size() == entityPoints.size();
+          for (std::size_t q = 0; equal && q < entityPoints.size(); ++q)
+            equal = (it->second[q] - entityPoints[q]).two_norm() <= 1e-12;
+          t.check(equal) << shapeName(type) << " codim " << c << " sub-entity " << i << ": points differ";
+        }
+      }
+    }
+  }
+}
+
+// Elements sharing an edge or face have the same interpolation points on it, in the same order,
+// for all vertex numberings and between element shapes, also with anisotropic face orders.
+void testPointCorrespondence (TestSuite& testSuite)
+{
+  TestSuite t("interpolation points of neighbors");
+  using Tri = LobattoSimplexLocalFiniteElement<double,double,2>;
+  using Quad = LobattoCubeLocalFiniteElement<double,double,2>;
+  using Tet = LobattoSimplexLocalFiniteElement<double,double,3>;
+  using Hex = LobattoCubeLocalFiniteElement<double,double,3>;
+  using Prism = LobattoPrismLocalFiniteElement<double,double>;
+  for (unsigned int p = 2; p <= 5; ++p) {
+    PointReference reference2d, reference3d;
+    std::size_t comparisons = 0;
+    collectPoints<Tri>(t, LobattoHomogeneousOrders<2>(p), 1, reference2d, comparisons);
+    collectPoints<Quad>(t, LobattoHomogeneousOrders<2>(p), 1, reference2d, comparisons);
+    collectPoints<Tet>(t, LobattoHomogeneousOrders<3>(p), 1, reference3d, comparisons);
+    collectPoints<Prism>(t, LobattoHomogeneousOrders<3>(p), 1, reference3d, comparisons);
+    collectPoints<Hex>(t, LobattoHomogeneousOrders<3>(p), 37, reference3d, comparisons);
+    t.check(comparisons > 0, "Nothing compared");
+  }
+  for (auto [q0,q1] : {std::pair{2u,4u}, std::pair{5u,3u}}) {
+    PointReference reference;
+    std::size_t comparisons = 0;
+    LobattoOrders<3> orders(4u);
+    for (int i = 0; i < 6; ++i) {
+      orders.set(i, 1, 0, q0);
+      orders.set(i, 1, 1, q1);
+    }
+    collectPoints<Hex>(t, orders, 37, reference, comparisons);
+    collectPoints<Prism>(t, orders, 1, reference, comparisons);
+    t.check(comparisons > 0, "Nothing compared");
+  }
+  testSuite.subTest(t);
+}
+
+
+// The sampling interpolant matches the function at all interpolation points
+template<class LFE>
+void testSamplingInterpolation (TestSuite& testSuite, unsigned int maxOrder, int stride, const std::string& name)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const auto& re = referenceElement<double,dim>(type);
+  const int nVertices = re.size(dim);
+  TestSuite t("sampling interpolation " + name);
+
+  auto check = [&](const LFE& fe, const std::string& context) {
+    std::vector<double> coeffs;
+    std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> values;
+    fe.localInterpolation().interpolate(&smoothFunction<dim>, coeffs);
+    for (const auto& x : fe.interpolationPoints()) {
+      fe.localBasis().evaluateFunction(x, values);
+      double fh = 0;
+      for (std::size_t j = 0; j < fe.size(); ++j)
+        fh += coeffs[j] * values[j][0];
+      t.check(std::abs(fh - smoothFunction<dim>(x)) <= 1e-10)
+        << context << ": interpolant " << fh << " != " << smoothFunction<dim>(x) << " at " << x;
+    }
+  };
+
+  for (unsigned int p = 1; p <= maxOrder; ++p)
+    for (const auto& ids : permutations(nVertices, stride))
+      check(LFE(p, orientationsFromIds<dim>(type, ids)), "p=" + std::to_string(p));
+
+  if constexpr(dim > 1) {
+    for (unsigned int p = 2; p <= std::min(maxOrder,5u); ++p) {
+      LobattoOrders<dim> orders(p);
+      for (int c = 1; c < dim; ++c)
+        for (int i = 0; i < re.size(c); ++i)
+          orders.set(i, c, 1 + (i + c + p) % (p + 1));
+      if (!type.isSimplex())
+        for (int k = 0; k < dim; ++k)
+          orders.setInterior(k, 1 + (k + p) % (p + 2));
+      for (const auto& ids : permutations(nVertices, 3*stride))
+        check(LFE(orders, orientationsFromIds<dim>(type, ids)), "variable orders p=" + std::to_string(p));
+    }
+  }
+  testSuite.subTest(t);
+}
+
+
+// Condition numbers (maximum norm) of the collocation matrices of the interior shape functions at
+// their sample points, for the standalone element of each shape
+template<class LFE>
+void testSamplingConditioning (TestSuite& testSuite, unsigned int maxOrder, double bound)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  TestSuite t("sampling conditioning " + shapeName(type));
+  std::vector<typename LFE::Traits::LocalBasisType::Traits::RangeType> values;
+  for (unsigned int p = 1; p <= maxOrder; ++p) {
+    LFE fe(p);
+    const auto points = fe.interpolationPoints();
+    std::vector<std::size_t> interior;
+    for (std::size_t j = 0; j < fe.size(); ++j)
+      if (fe.localCoefficients().localKey(j).codim() == 0)
+        interior.push_back(j);
+    const std::size_t n = interior.size();
+    if (n == 0)
+      continue;
+    DynamicMatrix<double> V(n, n);
+    for (std::size_t q = 0; q < n; ++q) {
+      fe.localBasis().evaluateFunction(points[interior[q]], values);
+      for (std::size_t l = 0; l < n; ++l)
+        V[q][l] = values[interior[l]][0];
+    }
+    const double norm = V.infinity_norm();
+    V.invert();
+    const double condition = norm * V.infinity_norm();
+    t.check(condition <= bound) << "p=" << p << ": condition number " << condition;
+    if (std::getenv("LOBATTO_VERBOSE"))
+      std::cout << "sampling conditioning " << shapeName(type) << " p=" << p << " (" << n << " functions): " << condition << "\n";
+  }
+  testSuite.subTest(t);
+}
+
+
 template<class LFE>
 void testAll (TestSuite& testSuite, unsigned int maxOrderFE, int stride)
 {
@@ -1618,6 +1988,60 @@ int main (int argc, char** argv)
   testH1Interpolation<TetH1>(testSuite, 5, "tetrahedron");
   testH1Interpolation<HexH1>(testSuite, 4, "hexahedron");
   testH1Interpolation<PrismH1>(testSuite, 5, "prism");
+
+  // point sets and sampling interpolation (step 4)
+  testGaussLobattoPoints<float>(testSuite);
+  testGaussLobattoPoints<double>(testSuite);
+  testGaussLobattoPoints<long double>(testSuite);
+  testInterpolationPoints<Line>(testSuite, 10, 1);
+  testInterpolationPoints<Quad>(testSuite, 6, 5);
+  testInterpolationPoints<Tri>(testSuite, 6, 1);
+  testInterpolationPoints<Tet>(testSuite, 5, 5);
+  testInterpolationPoints<Hex>(testSuite, 4, 4001);
+  testInterpolationPoints<Prism>(testSuite, 5, 29);
+  testPointCorrespondence(testSuite);
+
+  using S = LobattoSamplingInterpolation;
+  using LineS = LobattoCubeLocalFiniteElement<double,double,1,S>;
+  using QuadS = LobattoCubeLocalFiniteElement<double,double,2,S>;
+  using HexS = LobattoCubeLocalFiniteElement<double,double,3,S>;
+  using TriS = LobattoSimplexLocalFiniteElement<double,double,2,S>;
+  using TetS = LobattoSimplexLocalFiniteElement<double,double,3,S>;
+  using PrismS = LobattoPrismLocalFiniteElement<double,double,S>;
+  testSamplingInterpolation<LineS>(testSuite, 10, 1, "line");
+  testSamplingInterpolation<QuadS>(testSuite, 6, 5, "quadrilateral");
+  testSamplingInterpolation<TriS>(testSuite, 6, 1, "triangle");
+  testSamplingInterpolation<TetS>(testSuite, 5, 5, "tetrahedron");
+  testSamplingInterpolation<HexS>(testSuite, 4, 4001, "hexahedron");
+  testSamplingInterpolation<PrismS>(testSuite, 5, 29, "prism");
+  testInterpolationOfModes<LineS>(testSuite, 10, 1, "line sampling");
+  testInterpolationOfModes<QuadS>(testSuite, 5, 5, "quadrilateral sampling");
+  testInterpolationOfModes<TriS>(testSuite, 6, 1, "triangle sampling");
+  testInterpolationOfModes<TetS>(testSuite, 5, 5, "tetrahedron sampling");
+  testInterpolationOfModes<HexS>(testSuite, 3, 4001, "hexahedron sampling");
+  testInterpolationOfModes<PrismS>(testSuite, 4, 29, "prism sampling");
+  testSharedCoefficients<QuadS>(testSuite, 6, 1, "quadrilateral sampling");
+  testSharedCoefficients<TriS>(testSuite, 6, 1, "triangle sampling");
+  testSharedCoefficients<TetS>(testSuite, 5, 1, "tetrahedron sampling");
+  testSharedCoefficients<HexS>(testSuite, 4, 1, "hexahedron sampling");
+  testSharedCoefficients<PrismS>(testSuite, 5, 1, "prism sampling");
+  testInterpolationCopies<TriS>(testSuite, 4, "triangle sampling");
+  testInterpolationCopies<HexS>(testSuite, 2, "hexahedron sampling");
+  testPolynomialReproduction<QuadS>(testSuite, 6);
+  testPolynomialReproduction<TriS>(testSuite, 6);
+  testPolynomialReproduction<TetS>(testSuite, 5);
+  testPolynomialReproduction<HexS>(testSuite, 4);
+  testPolynomialReproduction<PrismS>(testSuite, 4);
+  testAnisotropicReproduction<HexS>(testSuite, {2,3,4}, 997);
+  testAnisotropicReproduction<PrismS>(testSuite, {5,5,2}, 23);
+  // bounds about 2-3 times the observed values; the interior lattice points of
+  // simplices give an exponential growth (about 2 per order)
+  testSamplingConditioning<Line>(testSuite, 19, 150);
+  testSamplingConditioning<Quad>(testSuite, 19, 1e4);
+  testSamplingConditioning<Hex>(testSuite, 10, 3e4);
+  testSamplingConditioning<Tri>(testSuite, 19, 1e6);
+  testSamplingConditioning<Tet>(testSuite, 12, 2e4);
+  testSamplingConditioning<Prism>(testSuite, 10, 5e4);
 
   testPolynomialReproduction<QuadH1>(testSuite, 6);
   testPolynomialReproduction<TriH1>(testSuite, 6);
