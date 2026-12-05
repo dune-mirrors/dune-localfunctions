@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <utility>
 
 #include <dune/geometry/type.hh>
 
@@ -57,11 +58,10 @@ namespace Impl {
    * `Experimental::FaceOrientations`. For a default constructed orientation, the local
    * orientation of the reference element is used.
    *
-   * The local interpolation is selected by a policy type `Interpolation`, which provides
-   * the member alias template `Interpolation::LocalInterpolation<LB>` for the local basis
-   * type `LB`. This type must be constructible from `const LB&` and copyable. The
-   * provided policies are \ref LobattoL2Interpolation (default) and
-   * \ref LobattoH1SeminormInterpolation.
+   * The available interpolation methods are \ref LobattoL2Interpolation (default) and
+   * \ref LobattoH1SeminormInterpolation. The basis and interpolation are stored by
+   * value. Interpolation owns a snapshot of the oriented basis. Reorientation builds
+   * a new snapshot from the same orientation-independent shape data.
    *
    * \tparam D              Type used for domain coordinates
    * \tparam R              Type used for function values

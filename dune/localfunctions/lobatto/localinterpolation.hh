@@ -5,15 +5,16 @@
 #ifndef DUNE_LOCALFUNCTIONS_LOBATTO_LOCALINTERPOLATION_HH
 #define DUNE_LOCALFUNCTIONS_LOBATTO_LOCALINTERPOLATION_HH
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
 #include <cmath>
 #include <compare>
-#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include <dune/common/exceptions.hh>
@@ -26,6 +27,7 @@
 #include <dune/localfunctions/common/rangecast.hh>
 #include <dune/localfunctions/lobatto/localbasis.hh>
 #include <dune/localfunctions/lobatto/orders.hh>
+#include <dune/localfunctions/lobatto/orientation.hh>
 
 namespace Dune {
 namespace Impl {
@@ -114,111 +116,152 @@ namespace Impl {
     }
   };
 
-  // Compute the projection data for a sub-entity with the canonical geometry type `id`
+  template<class D, int dim>
+  void lobattoAppendProjectionPoint (std::vector<std::array<D,3>>& points,
+                                     const FieldVector<D,dim>& x)
+  {
+    std::array<D,3> point{};
+    std::copy(x.begin(), x.end(), point.begin());
+    points.push_back(point);
+  }
+
+  template<class Basis, class D, class R, int dim>
+  void lobattoAssembleL2Projection (const Basis& basis,
+                                   const QuadratureRule<D,dim>& rule,
+                                   LobattoProjectionData<D,R>& data, std::vector<R>& gram)
+  {
+    const unsigned int n = data.size;
+    std::vector<R> values(n);
+    for (const auto& qp : rule) {
+      basis.template forEachInteriorMode<0>(qp.position(), [&](unsigned int k, const auto& jet) {
+        assert(k < n);
+        values[k] = jet.v;
+      });
+      lobattoAppendProjectionPoint(data.points, qp.position());
+      data.weights.push_back(qp.weight());
+      for (unsigned int k = 0; k < n; ++k)
+        for (unsigned int l = 0; l < n; ++l)
+          gram[k*n+l] += qp.weight() * values[k] * values[l];
+    }
+  }
+
+  template<class Basis, class D, class R, int dim>
+  void lobattoAssembleH1Projection (const Basis& basis,
+                                   const QuadratureRule<D,dim>& rule, int quadratureOrder,
+                                   LobattoProjectionData<D,R>& data, std::vector<R>& gram)
+  {
+    const unsigned int n = data.size;
+    std::vector<FieldVector<R,dim>> gradients(n);
+
+    // Row q of rhsWeights holds the weights of quadrature point q, indexed by the mode.
+    auto appendWeights = [&] {
+      data.rhsWeights.resize(data.rhsWeights.size() + n, R(0));
+      return data.rhsWeights.data() + data.rhsWeights.size() - n;
+    };
+
+    // Gram matrix of gradients and the volume term -int_S r Laplace(psi_l).
+    for (const auto& qp : rule) {
+      lobattoAppendProjectionPoint(data.points, qp.position());
+      R* weights = appendWeights();
+      basis.template forEachInteriorMode<2>(qp.position(), [&](unsigned int k, const auto& jet) {
+        assert(k < n);
+        std::copy(jet.g.begin(), jet.g.end(), gradients[k].begin());
+        R laplacian(0);
+        for (int axis = 0; axis < dim; ++axis)
+          laplacian += jet.h[axis][axis];
+        weights[k] = -R(qp.weight()) * laplacian;
+      });
+      for (unsigned int k = 0; k < n; ++k)
+        for (unsigned int l = 0; l < n; ++l)
+          gram[k*n+l] += qp.weight() * (gradients[k] * gradients[l]);
+    }
+
+    // Boundary term int_{boundary S} r d_nu psi_l. The edge residual vanishes at its endpoints.
+    if constexpr(dim >= 2) {
+      const auto& ref = referenceElement<D,dim>(Basis::Data::type());
+      for (int facet = 0; facet < ref.size(1); ++facet) {
+        const auto geometry = ref.template geometry<1>(facet);
+        const auto normal = ref.integrationOuterNormal(facet);
+        for (const auto& qp : QuadratureRules<D,dim-1>::rule(ref.type(facet,1), quadratureOrder)) {
+          const auto x = geometry.global(qp.position());
+          lobattoAppendProjectionPoint(data.points, x);
+          R* weights = appendWeights();
+          basis.template forEachInteriorMode<1>(x, [&](unsigned int k, const auto& jet) {
+            assert(k < n);
+            FieldVector<R,dim> gradient;
+            std::copy(jet.g.begin(), jet.g.end(), gradient.begin());
+            weights[k] = R(qp.weight()) * (gradient * normal);
+          });
+        }
+      }
+    }
+  }
+
+  // Compute the projection using the bubble modes of a standalone reference entity.
   template<class D, class R, GeometryType::Id id>
   std::unique_ptr<const LobattoProjectionData<D,R>> lobattoComputeProjectionData (const LobattoProjectionKey& key)
   {
     constexpr GeometryType type = id;
-    constexpr int m = type.dim();
+    constexpr int dim = type.dim();
     assert(key.type == id);
 
-    // the reference element of the sub-entity with its interior orders
-    LobattoOrders<m> orders(1u);
+    LobattoOrders<dim> orders(1u);
     if constexpr(type.isCube()) {
-      for (int k = 0; k < m; ++k)
+      for (int k = 0; k < dim; ++k)
         orders.setInterior(k, key.orders[k]);
     }
     else
       orders.set(0, 0, key.orders[0]);
+
     using Basis = LobattoLocalBasis<D,R,id>;
-    const auto data = std::make_shared<const typename Basis::Data>(orders);
-    const Basis basis(data, {});
-    const auto& interior = data->entities.back();
+    const auto shapeData = std::make_shared<const typename Basis::Data>(orders);
+    const Basis basis(shapeData, {});
+    const auto& interior = shapeData->entities.back();
     assert(interior.codim == 0);
-    const unsigned int n = interior.size;
-    const unsigned int offset = interior.offset;
 
-    auto pd = std::make_unique<LobattoProjectionData<D,R>>();
-    pd->size = n;
-    std::vector<R> G(n*n, R(0));
+    auto data = std::make_unique<LobattoProjectionData<D,R>>();
+    data->size = interior.size;
+    std::vector<R> gram(interior.size * interior.size, R(0));
+    const auto& rule = QuadratureRules<D,dim>::rule(type, key.quadratureOrder);
+    if (key.projection == LobattoProjection::L2)
+      lobattoAssembleL2Projection(basis, rule, *data, gram);
+    else
+      lobattoAssembleH1Projection(basis, rule, key.quadratureOrder, *data, gram);
+    data->factorize(std::move(gram));
+    return data;
+  }
 
-    const auto& rule = QuadratureRules<D,m>::rule(type, key.quadratureOrder);
-    auto addPoint = [&](const FieldVector<D,m>& x) {
-      std::array<D,3> s{};
-      for (int k = 0; k < m; ++k)
-        s[k] = x[k];
-      pd->points.push_back(s);
+  // The key describes the reference entity. Its parent element and builder are immaterial.
+  template<class D, class R>
+  class LobattoProjectionCache
+  {
+    using Data = LobattoProjectionData<D,R>;
+
+    struct Entry
+    {
+      std::once_flag initialized;
+      std::unique_ptr<const Data> data;
     };
 
-    if (key.projection == LobattoProjection::L2) {
-      std::vector<typename Basis::Traits::RangeType> values;
-      for (const auto& qp : rule) {
-        basis.evaluateFunction(qp.position(), values);
-        addPoint(qp.position());
-        pd->weights.push_back(qp.weight());
-        for (unsigned int k = 0; k < n; ++k)
-          for (unsigned int l = 0; l < n; ++l)
-            G[k*n+l] += qp.weight() * values[offset+k][0] * values[offset+l][0];
-      }
-    }
-    else {
-      // Gram matrix of the gradients and the right-hand side after integration by parts:
-      //   int_S grad r . grad psi_l = - int_S r Laplace(psi_l) + int_{boundary S} r d_nu psi_l
-      std::vector<typename Basis::Traits::JacobianType> jacobians;
-      std::vector<typename Basis::Traits::RangeType> second;
-      std::vector<R> laplace(n);
-      for (const auto& qp : rule) {
-        basis.evaluateJacobian(qp.position(), jacobians);
-        std::fill(laplace.begin(), laplace.end(), R(0));
-        for (int k = 0; k < m; ++k) {
-          std::array<unsigned int,m> order{};
-          order[k] = 2;
-          basis.partial(order, qp.position(), second);
-          for (unsigned int l = 0; l < n; ++l)
-            laplace[l] += second[offset+l][0];
-        }
-        addPoint(qp.position());
-        for (unsigned int l = 0; l < n; ++l)
-          pd->rhsWeights.push_back(-R(qp.weight()) * laplace[l]);
-        for (unsigned int k = 0; k < n; ++k)
-          for (unsigned int l = 0; l < n; ++l)
-            G[k*n+l] += qp.weight() * (jacobians[offset+k][0] * jacobians[offset+l][0]);
-      }
-
-      // The residual vanishes at the end points of an edge, since the vertex coefficients
-      // interpolate the function values.
-      if constexpr(m >= 2) {
-        const auto& re = referenceElement<D,m>(type);
-        for (int i = 0; i < re.size(1); ++i) {
-          const auto geometry = re.template geometry<1>(i);
-          const auto normal = re.integrationOuterNormal(i);
-          for (const auto& qp : QuadratureRules<D,m-1>::rule(re.type(i,1), key.quadratureOrder)) {
-            const auto x = geometry.global(qp.position());
-            basis.evaluateJacobian(x, jacobians);
-            addPoint(x);
-            for (unsigned int l = 0; l < n; ++l)
-              pd->rhsWeights.push_back(R(qp.weight()) * (jacobians[offset+l][0] * normal));
-          }
-        }
-      }
+  public:
+    template<class Compute>
+    static const Data& get (const LobattoProjectionKey& key, Compute&& compute)
+    {
+      auto& entry = findOrInsert(key);
+      std::call_once(entry.initialized, [&] { entry.data = compute(); });
+      return *entry.data;
     }
 
-    pd->factorize(std::move(G));
-    return pd;
-  }
-
-  // Global cache of the projection data, shared by all Lobatto elements with the same number types
-  template<class D, class R, class Compute>
-  const LobattoProjectionData<D,R>& lobattoProjectionData (const LobattoProjectionKey& key, Compute&& compute)
-  {
-    static std::mutex mutex;
-    static std::map<LobattoProjectionKey, std::unique_ptr<const LobattoProjectionData<D,R>>> cache;
-    std::lock_guard<std::mutex> lock(mutex);
-    auto& entry = cache[key];
-    if (!entry)
-      entry = compute();
-    return *entry;
-  }
+  private:
+    // Entries stay alive for the lifetime of the cache, including after a failed build.
+    static Entry& findOrInsert (const LobattoProjectionKey& key)
+    {
+      static std::mutex mutex;
+      static std::map<LobattoProjectionKey, Entry> cache;
+      std::lock_guard lock(mutex);
+      return cache.try_emplace(key).first->second;
+    }
+  };
 
 
   /**
@@ -266,10 +309,7 @@ namespace Impl {
   public:
     explicit LobattoLocalInterpolation (const LocalBasis& localBasis)
       : localBasis_(localBasis)
-    {
-      for (auto& slot : slots_)
-        slot.store(nullptr, std::memory_order_relaxed);
-    }
+    {}
 
     LobattoLocalInterpolation (const LobattoLocalInterpolation& other)
       : localBasis_(other.localBasis_)
@@ -289,76 +329,67 @@ namespace Impl {
     void interpolate (const F& f, std::vector<C>& out) const
     {
       const auto& data = localBasis_.data();
-      const auto& re = referenceElement<D,dim>(data.type());
+      const auto& ref = referenceElement<D,dim>(data.type());
 
       out.resize(localBasis_.size());
       std::vector<typename LocalBasis::Traits::RangeType> values(localBasis_.size());
-      std::vector<R> b;
+      std::vector<R> rhs;
 
       for (std::size_t e = 0; e < data.entities.size(); ++e) {
         const auto& entity = data.entities[e];
-        const auto& V = localBasis_.entityVertices(e);
-        const int m = entity.dim;
-
-        // vertex coefficients by function evaluation
-        if (m == 0) {
-          out[entity.offset] = C(Impl::rangeCast(f(re.position(V[0],dim))));
-          continue;
-        }
-
-        // parametrization of the sub-entity with respect to its global orientation
-        auto position = [&](const std::array<D,3>& s) {
-          Domain x = re.position(V[0],dim);
-          for (int j = 0; j < m; ++j) {
-            Domain t = re.position(V[j+1],dim);
-            t -= re.position(V[0],dim);
-            x.axpy(s[j], t);
-          }
-          return x;
-        };
-
-        const ProjectionData& pd = projectionData(e);
-        const unsigned int n = entity.size;
-        assert(pd.size == n);
-        b.assign(n, R(0));
-
-        // only the shape functions of the closure of the sub-entity are nonzero on it
-        const std::uint32_t closure = data.closure[e];
-        const std::uint32_t lower = closure & ~(std::uint32_t(1) << e);
-
-        for (std::size_t q = 0; q < pd.points.size(); ++q) {
-          const Domain x = position(pd.points[q]);
-          localBasis_.evaluateFunctionOnClosure(e, x, values);
-
-          // residual of the interpolant computed so far
-          R r = R(Impl::rangeCast(f(x)));
-          for (std::size_t e2 = 0; e2 < e; ++e2) {
-            if (!((lower >> e2) & 1u))
-              continue;
-            const auto& entity2 = data.entities[e2];
-            for (unsigned int k = entity2.offset; k < entity2.offset + entity2.size; ++k)
-              r -= R(out[k]) * values[k][0];
-          }
-
-          if constexpr(projection == LobattoProjection::L2) {
-            const R wr = pd.weights[q] * r;
-            for (unsigned int l = 0; l < n; ++l)
-              b[l] += wr * values[entity.offset+l][0];
-          }
-          else {
-            const R* w = &pd.rhsWeights[q*n];
-            for (unsigned int l = 0; l < n; ++l)
-              b[l] += w[l] * r;
-          }
-        }
-
-        pd.solve(b);
-        for (unsigned int l = 0; l < n; ++l)
-          out[entity.offset+l] = C(b[l]);
+        const auto& vertices = localBasis_.entityVertices(e);
+        if (entity.dim == 0)
+          out[entity.offset] = C(Impl::rangeCast(f(ref.position(vertices[0],dim))));
+        else
+          interpolateEntity(e, LobattoEntityEmbedding<D,dim>(ref, entity, vertices), f, out, values, rhs);
       }
     }
 
   private:
+    using Values = std::vector<typename LocalBasis::Traits::RangeType>;
+
+    template<class F, class C>
+    void interpolateEntity (std::size_t e, const LobattoEntityEmbedding<D,dim>& embedding,
+                            const F& f, std::vector<C>& out, Values& values, std::vector<R>& rhs) const
+    {
+      const auto& entity = localBasis_.data().entities[e];
+      const ProjectionData& pd = projectionData(e);
+      assert(pd.size == entity.size);
+      rhs.assign(entity.size, R(0));
+
+      for (std::size_t q = 0; q < pd.points.size(); ++q) {
+        const Domain x = embedding.global(pd.points[q]);
+        const R residual = sampleResidual(e, x, f, out, values);
+        if constexpr(projection == LobattoProjection::L2) {
+          const R weighted = pd.weights[q] * residual;
+          for (auto k : entity.functionIndices())
+            rhs[k - entity.offset] += weighted * values[k][0];
+        }
+        else {
+          const R* weights = &pd.rhsWeights[q*entity.size];
+          for (unsigned int l = 0; l < entity.size; ++l)
+            rhs[l] += weights[l] * residual;
+        }
+      }
+
+      pd.solve(rhs);
+      for (auto k : entity.functionIndices())
+        out[k] = C(rhs[k - entity.offset]);
+    }
+
+    template<class F, class C>
+    R sampleResidual (std::size_t e, const Domain& x, const F& f,
+                      const std::vector<C>& coefficients, Values& values) const
+    {
+      localBasis_.evaluateFunctionOnClosure(e, x, values);
+      R residual = R(Impl::rangeCast(f(x)));
+      localBasis_.data().forEachStrictSubEntity(e, [&](const LobattoEntity& sub) {
+        for (auto k : sub.functionIndices())
+          residual -= R(coefficients[k]) * values[k][0];
+      });
+      return residual;
+    }
+
     void copySlots (const LobattoLocalInterpolation& other)
     {
       for (std::size_t e = 0; e < slots_.size(); ++e)
@@ -374,7 +405,7 @@ namespace Impl {
         LobattoProjectionKey key{projection, entity.type, {}, 2*int(localBasis_.data().maxOrder)};
         for (int k = 0; k < entity.dim; ++k)
           key.orders[k] = entity.order[k];
-        pd = &lobattoProjectionData<D,R>(key, [&] { return compute(key); });
+        pd = &LobattoProjectionCache<D,R>::get(key, [&] { return compute(key); });
         slots_[e].store(pd, std::memory_order_release);
       }
       return *pd;
@@ -392,8 +423,9 @@ namespace Impl {
       return pd;
     }
 
+    // Own the oriented basis so copying interpolation preserves its lifetime and orientation.
     LocalBasis localBasis_;
-    mutable Slots slots_;
+    mutable Slots slots_{};
   };
 
 } // end namespace Impl

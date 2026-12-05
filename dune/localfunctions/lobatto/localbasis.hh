@@ -147,14 +147,29 @@ namespace Impl {
      * \brief Evaluate the shape functions associated to the closure of a sub-entity
      *
      * Only the entries of `out` of the shape functions associated to the sub-entities in
-     * `data().closure[e]` are set. All other shape functions vanish on `data().entities[e]`.
+     * `data().closureMask(e)` are set. All other shape functions vanish on `data().entities[e]`.
      * The vector `out` must have the size \ref size().
      */
     void evaluateFunctionOnClosure (std::size_t e, const typename Traits::DomainType& x,
                                     std::vector<typename Traits::RangeType>& out) const
     {
       assert(out.size() == size());
-      evaluate<0>(x, [&](unsigned int i, const auto& jet) { out[i] = jet.v; }, data_->closure[e]);
+      evaluate<0>(x, [&](unsigned int i, const auto& jet) { out[i] = jet.v; }, data_->closureMask(e));
+    }
+
+    // Implementation detail of LobattoLocalInterpolation, not part of the local basis interface.
+    // Visit the cell's bubble modes in coefficient order. The index passed to the
+    // visitor starts at zero within the cell, and the jet uses reference coordinates.
+    template<int d, class Visitor>
+    void forEachInteriorMode (const typename Traits::DomainType& x, Visitor&& visit) const
+    {
+      const auto& interior = data_->entities.back();
+      if (interior.codim != 0)
+        return;
+      const auto mask = std::uint32_t(1) << (data_->entities.size() - 1);
+      evaluate<d>(x, [&](unsigned int i, const auto& jet) {
+        visit(i - interior.offset, jet);
+      }, mask);
     }
 
     //! Evaluate the Jacobians of all shape functions

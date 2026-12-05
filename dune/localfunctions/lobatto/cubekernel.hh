@@ -5,7 +5,6 @@
 #ifndef DUNE_LOCALFUNCTIONS_LOBATTO_CUBEKERNEL_HH
 #define DUNE_LOCALFUNCTIONS_LOBATTO_CUBEKERNEL_HH
 
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -15,7 +14,6 @@
 
 #include <dune/localfunctions/lobatto/jet.hh>
 #include <dune/localfunctions/lobatto/lobatto1d.hh>
-#include <dune/localfunctions/lobatto/orientation.hh>
 #include <dune/localfunctions/lobatto/shapedata.hh>
 
 namespace Dune {
@@ -49,8 +47,8 @@ namespace Impl {
           auto& dir = directions_[e][j-1];
           // axis and orientation of the edge V_0 -> V_j
           const int k = std::countr_zero((unsigned int)(V[j] ^ V[0]));
-          dir.index = (unsigned char)(k);
-          dir.flip = (V[0] >> k) & 1;
+          dir.axis = static_cast<unsigned char>(k);
+          dir.reversed = (V[0] >> k) & 1;
         }
       }
     }
@@ -81,27 +79,33 @@ namespace Impl {
         // blending function in the fixed directions
         unsigned int freeAxes = 0;
         for (int j = 0; j < m; ++j)
-          freeAxes |= 1u << dirs[j].index;
+          freeAxes |= 1u << dirs[j].axis;
         auto blend = Jet<d>::one();
         for (int k = 0; k < dim; ++k)
           if (!((freeAxes >> k) & 1))
             blend = lobattoMultiplyAxis<d>(blend, lk[k][(V0 >> k) & 1], k);
 
-        for (unsigned int i = entity.offset; i < entity.offset + entity.size; ++i) {
+        for (auto i : entity.functionIndices()) {
           const auto& n = data.multiIndices[i];
           bool negate = false;
           for (int j = 0; j < m; ++j)
-            negate ^= dirs[j].flip && (n[j] & 1);
+            negate ^= dirs[j].reversed && (n[j] & 1);
           auto jet = negate ? -blend : blend;
           for (int j = 0; j < m; ++j)
-            jet = lobattoMultiplyAxis<d>(jet, lk[dirs[j].index][n[j]], dirs[j].index);
+            jet = lobattoMultiplyAxis<d>(jet, lk[dirs[j].axis][n[j]], dirs[j].axis);
           sink(i, jet);
         }
       }
     }
 
   private:
-    std::array<std::array<LobattoDirection,3>, Data::maxEntities> directions_{};
+    struct FreeDirection
+    {
+      unsigned char axis = 0;
+      bool reversed = false;
+    };
+
+    std::array<std::array<FreeDirection,3>, Data::maxEntities> directions_{};
   };
 
 }} // end namespace Dune::Impl

@@ -10,9 +10,23 @@
 #include <cassert>
 #include <compare>
 #include <cstdint>
+#include <limits>
+
+#include <dune/common/exceptions.hh>
 
 namespace Dune
 {
+  namespace Impl
+  {
+    constexpr std::uint8_t checkedLobattoOrder (unsigned int p)
+    {
+      constexpr unsigned int maxStoredOrder = std::numeric_limits<std::uint8_t>::max();
+      if (p == 0 || p > maxStoredOrder)
+        DUNE_THROW(RangeError, "Lobatto order " << p << " is outside the storage range 1,..." << maxStoredOrder);
+      return static_cast<std::uint8_t>(p);
+    }
+  }
+
   /**
    * \brief Polynomial orders of a Lobatto finite element on all sub-entities of the element
    *
@@ -26,7 +40,9 @@ namespace Dune
    *   simplex elements the order in direction 0 is used.
    * - Edges and faces have a single (isotropic) order.
    *
-   * All orders must be in the range `1,...,19`. For a conforming discretization
+   * Orders are stored as bytes. Constructors and setters reject values outside
+   * `1,...,255` before storing them. The finite element checks the supported range
+   * `1,...,19` when it builds its shape data. For a conforming discretization
    * the order on a sub-entity should not exceed the orders of the adjacent
    * elements (minimum rule).
    *
@@ -67,10 +83,8 @@ namespace Dune
      **/
     explicit constexpr LobattoOrders (const std::array<unsigned int, dim>& codimOrders)
     {
-      for (int c = 0; c < dim; ++c) {
-        assert(codimOrders[c] >= 1);
-        orders_[c].fill(std::uint8_t(codimOrders[c]));
-      }
+      for (int c = 0; c < dim; ++c)
+        orders_[c].fill(Impl::checkedLobattoOrder(codimOrders[c]));
     }
 
     //! Return the order of the `i`th sub-entity of codimension `c` in direction `k`
@@ -99,15 +113,15 @@ namespace Dune
     constexpr void set (unsigned int i, int c, unsigned int p)
     {
       assert(0 <= c && c < dim);
-      assert(p >= 1);
+      const auto order = Impl::checkedLobattoOrder(p);
       if (c == 0) {
         assert(i == 0);
         for (int k = 0; k < dim; ++k)
-          orders_[0][k] = std::uint8_t(p);
+          orders_[0][k] = order;
       }
       else {
         assert(i < maxSubEntities);
-        orders_[c][i] = std::uint8_t(p);
+        orders_[c][i] = order;
       }
     }
 
@@ -115,8 +129,7 @@ namespace Dune
     constexpr void setInterior (unsigned int k, unsigned int p)
     {
       assert(k < (unsigned int)(dim));
-      assert(p >= 1);
-      orders_[0][k] = std::uint8_t(p);
+      orders_[0][k] = Impl::checkedLobattoOrder(p);
     }
 
     //! Return the maximal order over all sub-entities
@@ -124,10 +137,10 @@ namespace Dune
     {
       unsigned int m = 1;
       for (int k = 0; k < dim; ++k)
-        m = std::max(m, (unsigned int)(orders_[0][k]));
+        m = std::max<unsigned int>(m, orders_[0][k]);
       for (int c = 1; c < dim; ++c)
         for (auto p : orders_[c])
-          m = std::max(m, (unsigned int)(p));
+          m = std::max<unsigned int>(m, p);
       return m;
     }
 
@@ -157,10 +170,8 @@ namespace Dune
 
     //! Construct orders that are equal to `p` on all sub-entities
     explicit constexpr LobattoHomogeneousOrders (unsigned int p = 1)
-      : p_(std::uint8_t(p))
-    {
-      assert(p >= 1);
-    }
+      : p_(Impl::checkedLobattoOrder(p))
+    {}
 
     //! Return the order of the `i`th sub-entity of codimension `c` in direction `k`
     constexpr unsigned int operator() ([[maybe_unused]] unsigned int i, int c,

@@ -15,6 +15,7 @@
 
 #include <dune/common/exceptions.hh>
 #include <dune/common/math.hh>
+#include <dune/common/rangeutilities.hh>
 
 #include <dune/geometry/referenceelements.hh>
 #include <dune/geometry/type.hh>
@@ -107,9 +108,13 @@ namespace Impl {
     unsigned char index;            // index of the sub-entity
     unsigned char dim;              // dimension of the sub-entity
     std::array<unsigned char,3> order{};    // polynomial order per free direction
-    std::array<unsigned char,3> maxIndex{}; // maximal polynomial index per free direction
     unsigned int offset;            // index of the first associated shape function
     unsigned int size;              // number of associated shape functions
+
+    auto functionIndices () const
+    {
+      return Dune::range(offset, offset + size);
+    }
   };
 
   /**
@@ -140,12 +145,10 @@ namespace Impl {
     static constexpr std::size_t maxEntities = lobattoNumSubEntities(id);
 
     std::vector<LobattoEntity> entities;
-    std::vector<std::array<unsigned char,3>> multiIndices;
+    using MultiIndex = std::array<unsigned char,3>;
+    std::vector<MultiIndex> multiIndices;
     std::vector<LocalKey> localKeys;
     unsigned int maxOrder = 1;
-
-    //! Bit `e'` of `closure[e]` is set if `entities[e']` is a sub-entity of (or equal to) `entities[e]`
-    std::vector<std::uint32_t> closure;
 
     template<class Orders>
     explicit LobattoShapeData (const Orders& orders)
@@ -162,58 +165,16 @@ namespace Impl {
           // polynomial order in each free direction
           std::array<unsigned int,3> p{};
           for (int k = 0; k < m; ++k) {
-            p[k] = (c == 0 && type().isCube()) ? orders(0,0,k) : orders(i,c,0);
-            if (p[k] < 1 || p[k] > pMax)
-              DUNE_THROW(Dune::RangeError, "Lobatto local basis: order " << p[k] << " of sub-entity (" << i
+            const auto requested = (c == 0 && type().isCube()) ? orders(0,0,k) : orders(i,c,0);
+            if (requested < 1 || requested > pMax)
+              DUNE_THROW(Dune::RangeError, "Lobatto local basis: order " << requested << " of sub-entity (" << i
                 << "," << c << ") not in the supported range 1,...," << pMax);
+            p[k] = requested;
             maxOrder = std::max(maxOrder, p[k]);
           }
 
-          // all multi-indices of this sub-entity, ordered in shells of increasing degree
-          std::vector<std::array<unsigned char,3>> mi;
-          if (m == 0)
-            mi.push_back({0,0,0});
-          else if (tensor) {
-            // n_k in 2,...,p_k
-            std::array<unsigned char,3> n{2,2,2};
-            bool empty = false;
-            for (int k = 0; k < m; ++k)
-              empty |= (p[k] < 2);
-            while (!empty) {
-              mi.push_back(n);
-              int k = 0;
-              for (; k < m; ++k) {
-                if (++n[k] <= p[k]) break;
-                n[k] = 2;
-              }
-              if (k == m) break;
-            }
-            auto degree = [m](const auto& a) { return *std::max_element(a.begin(), a.begin()+m); };
-            std::stable_sort(mi.begin(), mi.end(), [&](const auto& a, const auto& b) {
-              return degree(a) < degree(b); });
-          }
-          else {
-            // n_k >= 1 with n_1 + ... + n_m <= p-1
-            const int q = int(p[0]) - 1;
-            std::array<unsigned char,3> n{1,1,1};
-            if (q >= m) {
-              while (true) {
-                mi.push_back(n);
-                int k = 0;
-                for (; k < m; ++k) {
-                  ++n[k];
-                  int s = 0;
-                  for (int l = 0; l < m; ++l) s += n[l];
-                  if (s <= q) break;
-                  n[k] = 1;
-                }
-                if (k == m) break;
-              }
-            }
-            auto degree = [m](const auto& a) { return std::accumulate(a.begin(), a.begin()+m, 0); };
-            std::stable_sort(mi.begin(), mi.end(), [&](const auto& a, const auto& b) {
-              return degree(a) < degree(b); });
-          }
+          const auto mi = m == 0 ? std::vector<MultiIndex>{{0,0,0}}
+                        : tensor ? tensorModes(m, p) : simplexModes(m, p[0]);
 
           if (mi.empty())
             continue;
@@ -223,10 +184,8 @@ namespace Impl {
           e.codim = (unsigned char)(c);
           e.index = (unsigned char)(i);
           e.dim = (unsigned char)(m);
-          for (int k = 0; k < m; ++k) {
-            e.order[k] = (unsigned char)(p[k]);
-            e.maxIndex[k] = (unsigned char)(tensor ? p[k] : p[k]-1);
-          }
+          for (int k = 0; k < m; ++k)
+            e.order[k] = static_cast<unsigned char>(p[k]);
           e.offset = (unsigned int)(multiIndices.size());
           e.size = (unsigned int)(mi.size());
           entities.push_back(e);
@@ -244,11 +203,27 @@ namespace Impl {
       for (std::size_t e = 0; e < entities.size(); ++e)
         for (int k = 0; k < re.size(entities[e].index, entities[e].codim, dim); ++k)
           vertices[e] |= 1u << re.subEntity(entities[e].index, entities[e].codim, k, dim);
-      closure.assign(entities.size(), 0u);
+      closures_.assign(entities.size(), 0u);
       for (std::size_t e = 0; e < entities.size(); ++e)
         for (std::size_t e2 = 0; e2 < entities.size(); ++e2)
           if ((vertices[e2] & vertices[e]) == vertices[e2])
-            closure[e] |= 1u << e2;
+            closures_[e] |= 1u << e2;
+    }
+
+    //! Select the active sub-entities in the closure of entity e, including e itself.
+    std::uint32_t closureMask (std::size_t e) const
+    {
+      return closures_[e];
+    }
+
+    //! Visit strict sub-entities in interpolation order.
+    template<class F>
+    void forEachStrictSubEntity (std::size_t e, F&& visit) const
+    {
+      const auto mask = closureMask(e);
+      for (std::size_t sub = 0; sub < e; ++sub)
+        if ((mask >> sub) & 1u)
+          visit(entities[sub]);
     }
 
     static constexpr GeometryType type ()
@@ -260,6 +235,72 @@ namespace Impl {
     {
       return (unsigned int)(multiIndices.size());
     }
+
+  private:
+    // Enumerate with the first index varying fastest, then group by maximal degree.
+    static std::vector<MultiIndex> tensorModes (int dim, const std::array<unsigned int,3>& orders)
+    {
+      std::vector<MultiIndex> modes;
+      if (std::any_of(orders.begin(), orders.begin()+dim, [](auto p) { return p < 2; }))
+        return modes;
+
+      std::size_t count = 1;
+      for (int k = 0; k < dim; ++k)
+        count *= orders[k] - 1;
+      modes.reserve(count);
+
+      MultiIndex n{2,2,2};
+      while (true) {
+        modes.push_back(n);
+        int k = 0;
+        for (; k < dim; ++k) {
+          if (++n[k] <= orders[k])
+            break;
+          n[k] = 2;
+        }
+        if (k == dim)
+          break;
+      }
+      const auto degree = [dim](const auto& a) { return *std::max_element(a.begin(), a.begin()+dim); };
+      std::stable_sort(modes.begin(), modes.end(), [&](const auto& a, const auto& b) {
+        return degree(a) < degree(b);
+      });
+      return modes;
+    }
+
+    // Enumerate positive indices with sum <= p-1, then group by total degree.
+    // As on tensors, preserve the first-index-fastest order within each shell.
+    static std::vector<MultiIndex> simplexModes (int dim, unsigned int order)
+    {
+      std::vector<MultiIndex> modes;
+      const int maxSum = int(order) - 1;
+      if (maxSum < dim)
+        return modes;
+
+      // Subtracting one from each index gives all nonnegative indices with sum <= maxSum-dim.
+      modes.reserve(Dune::binomial(maxSum, dim));
+
+      const auto sum = [dim](const auto& a) { return std::accumulate(a.begin(), a.begin()+dim, 0); };
+      MultiIndex n{1,1,1};
+      while (true) {
+        modes.push_back(n);
+        int k = 0;
+        for (; k < dim; ++k) {
+          ++n[k];
+          if (sum(n) <= maxSum)
+            break;
+          n[k] = 1;
+        }
+        if (k == dim)
+          break;
+      }
+      std::stable_sort(modes.begin(), modes.end(), [&](const auto& a, const auto& b) {
+        return sum(a) < sum(b);
+      });
+      return modes;
+    }
+
+    std::vector<std::uint32_t> closures_;
   };
 
 }} // end namespace Dune::Impl

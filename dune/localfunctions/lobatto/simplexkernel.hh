@@ -5,7 +5,6 @@
 #ifndef DUNE_LOCALFUNCTIONS_LOBATTO_SIMPLEXKERNEL_HH
 #define DUNE_LOCALFUNCTIONS_LOBATTO_SIMPLEXKERNEL_HH
 
-#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
@@ -15,7 +14,6 @@
 
 #include <dune/localfunctions/lobatto/jet.hh>
 #include <dune/localfunctions/lobatto/lobatto1d.hh>
-#include <dune/localfunctions/lobatto/orientation.hh>
 #include <dune/localfunctions/lobatto/shapedata.hh>
 
 namespace Dune {
@@ -24,8 +22,7 @@ namespace Impl {
   /**
    * \brief Evaluation of the Lobatto shape functions on the reference simplex
    *
-   * Holds the free directions of the sub-entities decoded from their ordered vertices and
-   * the maximal kernel index per edge, see \ref LobattoLocalBasis for the shape functions.
+   * Uses the ordered vertices of each entity directly, see \ref LobattoLocalBasis.
    */
   template<class R, int dim>
   class LobattoSimplexKernel
@@ -41,33 +38,11 @@ namespace Impl {
     using Data = LobattoShapeData<lobattoGeometryId(GeometryTypes::simplex(dim))>;
     using Vertices = std::array<LobattoEntityVertices, Data::maxEntities>;
 
-    // Decode the free directions of all sub-entities from their ordered vertices
-    void update (const Data& data, const Vertices& vertices)
-    {
-      kernelMax_.fill(-1);
-      for (std::size_t e = 0; e < data.entities.size(); ++e) {
-        const auto& entity = data.entities[e];
-        const auto& V = vertices[e];
-        for (int j = 1; j <= entity.dim; ++j) {
-          auto& dir = directions_[e][j-1];
-          // pair of vertices (u,v) with u < v, such that lambda_{V_j} - lambda_{V_0} = +-(lambda_v - lambda_u)
-          const int u = std::min(V[0], V[j]), v = std::max(V[0], V[j]);
-          dir.index = (unsigned char)(pairIndex(u,v));
-          dir.flip = V[0] > V[j];
-          if (entity.dim == 1)
-            kernelMax_[dir.index] = std::max(kernelMax_[dir.index], int(entity.maxIndex[0]) - 2);
-        }
-      }
-    }
+    // The simplex kernel reads the ordered vertices directly and caches nothing.
+    void update (const Data&, const Vertices&) {}
 
-    // Evaluate the shape functions on simplices
-    //
-    // Edge functions: the kernel functions phi_r(lambda_v - lambda_u) are evaluated once
-    // per pair of vertices u < v. For lambda_u - lambda_v, the symmetry
-    // phi_r(-s) = (-1)^r phi_r(s) is used.
-    //
-    // Face and interior functions (integrated Jacobi bubbles): the factors E_i, I_j and
-    // I_k are tabulated once per sub-entity and combined per shape function.
+    // Each edge uses one kernel sweep in its oriented barycentric difference.
+    // Face and cell functions use the integrated Jacobi factors E_i, I_j and I_k.
     template<int d, class D, class Sink>
     void evaluate (const Data& data, const Vertices& vertices, const FieldVector<D,dim>& x, Sink& sink, std::uint32_t entityMask) const
     {
@@ -83,34 +58,12 @@ namespace Impl {
         gradLambda[k+1][k] = R(1);
       }
 
-      // kernel functions for all pairs of vertices that span an edge with shape functions
-      // in entityMask
-      std::uint32_t pairMask = ~0u;
-      if (entityMask != ~0u) {
-        pairMask = 0u;
-        for (std::size_t e = 0; e < data.entities.size(); ++e)
-          if (((entityMask >> e) & 1u) && data.entities[e].dim == 1)
-            pairMask |= 1u << directions_[e][0].index;
-      }
-      std::array<std::array<std::array<R,d+1>, Poly::maxKernelOrder+1>, numPairs> phi;
-      std::array<FieldVector<R,dim>, numPairs> gradS;
-      for (int u = 0; u <= dim; ++u) {
-        for (int v = u+1; v <= dim; ++v) {
-          const int P = pairIndex(u,v);
-          if (kernelMax_[P] < 0 || !((pairMask >> P) & 1u))
-            continue;
-          Poly::template evaluateKernel<d>(kernelMax_[P], lambda[v] - lambda[u], phi[P]);
-          gradS[P] = gradLambda[v];
-          gradS[P] -= gradLambda[u];
-        }
-      }
-
+      std::array<std::array<R,d+1>, Poly::maxKernelOrder+1> edgeKernel;
       for (std::size_t e = 0; e < data.entities.size(); ++e) {
         if (!((entityMask >> e) & 1u))
           continue;
         const auto& entity = data.entities[e];
         const auto& V = vertices[e];
-        const auto& dirs = directions_[e];
         const int m = entity.dim;
 
         if (m >= 2) {
@@ -134,22 +87,18 @@ namespace Impl {
           continue;
         }
 
-        const int P = dirs[0].index;
-        for (unsigned int i = entity.offset; i < entity.offset + entity.size; ++i) {
-          const int r = data.multiIndices[i][0] - 2;
-          const bool negate = dirs[0].flip && (r & 1);
-          sink(i, lobattoMultiply<d>(negate ? -blend : blend, phi[P][r], gradS[P]));
+        const R difference = lambda[V[1]] - lambda[V[0]];
+        auto gradDifference = gradLambda[V[1]];
+        gradDifference -= gradLambda[V[0]];
+        Poly::template evaluateKernel<d>(entity.order[0] - 2, difference, edgeKernel);
+        for (auto f : entity.functionIndices()) {
+          const int r = data.multiIndices[f][0] - 2;
+          sink(f, lobattoMultiply<d>(blend, edgeKernel[r], gradDifference));
         }
       }
     }
 
   private:
-    // Index of the pair of vertices (u,v) with u < v
-    static constexpr int pairIndex (int u, int v)
-    {
-      return u*(2*dim+1-u)/2 + (v-u-1);
-    }
-
     // Evaluate the integrated Jacobi bubbles of a face or the interior of a simplex
     //
     // With the barycentric coordinates a,b,c(,d) of the ordered vertices V_0,...,V_m of the
@@ -170,13 +119,13 @@ namespace Impl {
       using Partials = typename Poly::template Partials<d>;
 
       const int m = entity.dim;
-      const unsigned int p = entity.maxIndex[0] + 1;   // order of the sub-entity
+      const unsigned int p = entity.order[0];
       const unsigned int iMax = p - (m-1);
 
       std::array<Partials, pMax+1> partials;
       std::array<Jet<d>, pMax+1> E;                     // E[i]
-      std::array<Jet<d>, (pMax+1)*(pMax+2)/2> I2, I3;   // I2[offset2[i]+j], I3[offset3[i+j]+k]
-      std::array<unsigned int, pMax+1> offset2, offset3;
+      std::array<Jet<d>, (pMax+1)*(pMax+2)/2> I2, I3;   // I2[offset2[i]+(j-1)], I3[offset3[i+j]+(k-1)]
+      std::array<std::size_t, pMax+1> offset2, offset3;
 
       const R a = lambda[V[0]], b = lambda[V[1]], c = lambda[V[2]];
       const auto& ga = gradLambda[V[0]];
@@ -195,21 +144,21 @@ namespace Impl {
       gt += gc;
       // t = a+b+c is the constant 1 in the interior of a triangle (but not in a tetrahedron)
       const bool constT = (m == dim && dim == 2);
-      unsigned int n = 0;
+      std::size_t n = 0;
       for (unsigned int i = 2; i <= iMax; ++i) {
         const unsigned int jMax = p - i - (m-2);
         Poly::template evaluateIntegratedJacobi<d>(jMax, 2*i, c, t, partials);
-        offset2[i] = n - 1;
+        offset2[i] = n;
         for (unsigned int j = 1; j <= jMax; ++j)
           I2[n++] = constT ? lobattoJetFromPartials<d,true>(partials[j], gc, gt)
                            : lobattoJetFromPartials<d>(partials[j], gc, gt);
       }
 
       if (m == 2) {
-        for (unsigned int f = entity.offset; f < entity.offset + entity.size; ++f) {
+        for (auto f : entity.functionIndices()) {
           const auto& mi = data.multiIndices[f];
           const unsigned int i = mi[0] + 1, j = mi[1];
-          sink(f, E[i] * I2[offset2[i] + j]);
+          sink(f, E[i] * I2[offset2[i] + j - 1]);
         }
         return;
       }
@@ -224,22 +173,17 @@ namespace Impl {
       for (unsigned int ij = 3; ij + 1 <= p; ++ij) {
         const unsigned int kMax = p - ij;
         Poly::template evaluateIntegratedJacobi<d>(kMax, 2*ij, dd, t3, partials);
-        offset3[ij] = n - 1;
+        offset3[ij] = n;
         for (unsigned int k = 1; k <= kMax; ++k)
           I3[n++] = lobattoJetFromPartials<d,true>(partials[k], gd, gd);
       }
 
-      for (unsigned int f = entity.offset; f < entity.offset + entity.size; ++f) {
+      for (auto f : entity.functionIndices()) {
         const auto& mi = data.multiIndices[f];
         const unsigned int i = mi[0] + 1, j = mi[1], k = mi[2];
-        sink(f, (E[i] * I2[offset2[i] + j]) * I3[offset3[i+j] + k]);
+        sink(f, (E[i] * I2[offset2[i] + j - 1]) * I3[offset3[i+j] + k - 1]);
       }
     }
-
-    static constexpr int numPairs = dim*(dim+1)/2;
-
-    std::array<std::array<LobattoDirection,3>, Data::maxEntities> directions_{};
-    std::array<int, numPairs> kernelMax_{};   // maximal kernel index per edge
   };
 
 }} // end namespace Dune::Impl

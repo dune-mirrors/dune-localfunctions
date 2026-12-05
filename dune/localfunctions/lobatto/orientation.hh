@@ -12,6 +12,7 @@
 #include <numeric>
 
 #include <dune/common/exceptions.hh>
+#include <dune/common/fvector.hh>
 #include <dune/common/indices.hh>
 
 #include <dune/geometry/referenceelements.hh>
@@ -100,14 +101,6 @@ namespace Impl {
     return table;
   }
 
-  // A free direction of a sub-entity: the axis (cube) or pair of vertices (simplex),
-  // and whether it is reversed
-  struct LobattoDirection
-  {
-    unsigned char index = 0;
-    bool flip = false;
-  };
-
   /**
    * \brief Globally ordered vertices of all sub-entities with shape functions
    *
@@ -153,6 +146,37 @@ namespace Impl {
       }
     }
   }
+
+  // Affine map from oriented entity reference coordinates into the host reference element.
+  template<class D, int dim>
+  class LobattoEntityEmbedding
+  {
+    using Domain = FieldVector<D,dim>;
+
+  public:
+    template<class Reference>
+    LobattoEntityEmbedding (const Reference& ref,
+                            const LobattoEntity& entity, const LobattoEntityVertices& vertices)
+      : origin_(ref.position(vertices[0], dim))
+      , dimension_(entity.dim)
+    {
+      for (int j = 0; j < dimension_; ++j)
+        directions_[j] = ref.position(vertices[j+1], dim) - origin_;
+    }
+
+    Domain global (const std::array<D,3>& point) const
+    {
+      Domain x = origin_;
+      for (int j = 0; j < dimension_; ++j)
+        x.axpy(point[j], directions_[j]);
+      return x;
+    }
+
+  private:
+    Domain origin_;
+    int dimension_;
+    std::array<Domain,dim> directions_;
+  };
 
 }} // end namespace Dune::Impl
 

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -969,25 +970,111 @@ void testInterpolationCopies (TestSuite& testSuite, unsigned int p, const std::s
   t.check(equal(interpolate(assigned), expected1), "assigned copy");
   t.check(equal(interpolate(reoriented), expected2), "reoriented element");
 
-  // concurrent first use of the global cache, with an order that is not used elsewhere
-  const unsigned int q = p + 3;
-  const auto expected = interpolate(LFE(q, o2));
+  // Race first use of the slots in one interpolation object and compare with a fresh one.
+  const unsigned int q = p + 4;
+  const LFE shared(q, o2);
   std::vector<std::vector<double>> results(4);
-  {
-    std::vector<std::thread> threads;
-    for (std::size_t i = 0; i < results.size(); ++i)
-      threads.emplace_back([&,i] { results[i] = interpolate(LFE(q+1, o2)); });
-    for (auto& thread : threads)
-      thread.join();
-  }
-  const auto expectedQ1 = interpolate(LFE(q+1, o2));
+  std::barrier start(static_cast<std::ptrdiff_t>(results.size()));
+  std::vector<std::thread> threads;
+  for (std::size_t i = 0; i < results.size(); ++i)
+    threads.emplace_back([&,i] {
+      start.arrive_and_wait();
+      results[i] = interpolate(shared);
+    });
+  for (auto& thread : threads)
+    thread.join();
+  const auto expected = interpolate(LFE(q, o2));
   for (const auto& r : results)
-    t.check(equal(r, expectedQ1), "concurrent interpolation");
-  t.check(!expected.empty());
+    t.check(equal(r, expected), "concurrent interpolation");
 
   testSuite.subTest(t);
 }
 
+
+// The projection cache is global. This test must run before any other test interpolates
+// with an order-4 line, so that a cache hit can only come from the elements created here.
+void testProjectionCache (TestSuite& testSuite)
+{
+  TestSuite t("Lobatto projection cache");
+  using Tri = LobattoSimplexLocalFiniteElement<double,double,2>;
+  using Quad = LobattoCubeLocalFiniteElement<double,double,2>;
+  using Cache = Impl::LobattoProjectionCache<double,double>;
+
+  const Tri triangle(4);
+  std::vector<double> coefficients;
+  triangle.localInterpolation().interpolate(smoothFunction<2>, coefficients);
+
+  const Impl::LobattoProjectionKey edge{Impl::LobattoProjection::L2, GeometryTypes::line, {4,0,0}, 8};
+  int builds = 0;
+  auto buildEdge = [&] {
+    ++builds;
+    return Impl::lobattoComputeProjectionData<double,double,GeometryTypes::line>(edge);
+  };
+  const auto& fromTriangle = Cache::get(edge, buildEdge);
+  t.check(builds == 0, "triangle edge is in the shared reference cache");
+
+  const Quad quadrilateral(4);
+  quadrilateral.localInterpolation().interpolate(smoothFunction<2>, coefficients);
+  const auto& fromQuadrilateral = Cache::get(edge, [&] { return buildEdge(); });
+  t.check(builds == 0 && &fromTriangle == &fromQuadrilateral, "edge data are shared across parent shapes and builders");
+  testSuite.subTest(t);
+}
+
+void testOrderValidation (TestSuite& testSuite)
+{
+  TestSuite t("Lobatto order validation");
+  using Quad = LobattoCubeLocalFiniteElement<double,double,2>;
+  t.checkThrow<RangeError>([] { Quad(257); }, "large homogeneous order");
+  t.checkThrow<RangeError>([] { Quad(0); }, "zero homogeneous order");
+
+  t.checkThrow<RangeError>([] { LobattoOrders<2>({3,257}); }, "large order in codimension constructor");
+  t.checkThrow<RangeError>([] { LobattoOrders<2>(257); }, "large order in uniform constructor");
+
+  LobattoOrders<2> orders(3);
+  t.checkThrow<RangeError>([&] { orders.setInterior(1, 257); }, "large directional order");
+  t.checkThrow<RangeError>([&] { orders.set(0, 1, 257); }, "large order from entity setter");
+  t.check(orders(0,0,1) == 3 && orders(0,1) == 3, "invalid setters preserve the stored orders");
+
+  orders.setInterior(1, 255);
+  t.check(orders(0,0,1) == 255, "largest byte-sized order");
+  t.checkThrow<RangeError>([&] { Quad{orders}; }, "representable order outside the basis range");
+  testSuite.subTest(t);
+}
+
+void testModeOrdering (TestSuite& testSuite)
+{
+  TestSuite t("Lobatto mode and local key ordering");
+  using Index = std::array<unsigned char,3>;
+  using Key = std::array<unsigned int,3>;
+  const auto check = [&](const auto& fe, const std::vector<Key>& keys, const std::vector<Index>& modes) {
+    t.require(fe.size() == keys.size(), "number of local keys");
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      const auto& key = fe.localCoefficients().localKey(i);
+      t.check(Key{key.subEntity(), key.codim(), key.index()} == keys[i], "local key") << i;
+    }
+    const auto& indices = fe.localBasis().data().multiIndices;
+    t.check(std::equal(modes.rbegin(), modes.rend(), indices.rbegin()), "cell mode ordering");
+  };
+
+  LobattoOrders<2> cubeOrders(1);
+  cubeOrders.setInterior(0, 3);
+  cubeOrders.setInterior(1, 4);
+  cubeOrders.set(1, 1, 3);
+  check(LobattoCubeLocalFiniteElement<double,double,2>(cubeOrders),
+        {{0,2,0}, {1,2,0}, {2,2,0}, {3,2,0}, {1,1,0}, {1,1,1},
+         {0,0,0}, {0,0,1}, {0,0,2}, {0,0,3}, {0,0,4}, {0,0,5}},
+        {{2,2,2}, {3,2,2}, {2,3,2}, {3,3,2}, {2,4,2}, {3,4,2}});
+
+  LobattoOrders<3> simplexOrders(1);
+  simplexOrders.set(0, 0, 5);
+  simplexOrders.set(2, 1, 4);
+  simplexOrders.set(1, 2, 2);
+  check(LobattoSimplexLocalFiniteElement<double,double,3>(simplexOrders),
+        {{0,3,0}, {1,3,0}, {2,3,0}, {3,3,0}, {1,2,0}, {2,1,0}, {2,1,1}, {2,1,2},
+         {0,0,0}, {0,0,1}, {0,0,2}, {0,0,3}},
+        {{1,1,1}, {2,1,1}, {1,2,1}, {1,1,2}});
+  testSuite.subTest(t);
+}
 
 // Reference implementation of the hierarchical H1-seminorm projection, with the gradient
 // of the function given explicitly
@@ -1159,6 +1246,10 @@ void testAll (TestSuite& testSuite, unsigned int maxOrderFE, int stride)
 int main (int argc, char** argv)
 {
   TestSuite testSuite;
+
+  testProjectionCache(testSuite);
+  testOrderValidation(testSuite);
+  testModeOrdering(testSuite);
 
   testJacobi<float>(testSuite);
   testJacobi<double>(testSuite);
