@@ -1172,6 +1172,47 @@ void testSharedCoefficients (TestSuite& testSuite, unsigned int maxOrder, int st
 }
 
 
+// An element of order p and an element with the same orders on all edges and faces but a
+// higher interior order compute identical coefficients on the edges and faces, also for a
+// function that is not in the space. A neighbor of a different order shares these.
+template<class LFE>
+void testVariableOrderSharedCoefficients (TestSuite& testSuite, unsigned int maxOrder, const std::string& name)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  TestSuite t("variable order shared coefficients " + name);
+  std::vector<double> uniformCoeffs, variableCoeffs;
+  for (unsigned int p = 1; p <= maxOrder; ++p) {
+    std::array<unsigned int,dim> codimOrders;
+    codimOrders.fill(p);
+    codimOrders[0] = p + 3;
+    const LFE uniform(p);
+    const LFE variable{LobattoOrders<dim>{codimOrders}};
+    uniform.localInterpolation().interpolate(smoothFunction<dim>, uniformCoeffs);
+    variable.localInterpolation().interpolate(smoothFunction<dim>, variableCoeffs);
+
+    using Key = std::array<unsigned int,3>;
+    std::map<Key, double> reference;
+    for (std::size_t j = 0; j < uniform.size(); ++j) {
+      const auto& lk = uniform.localCoefficients().localKey(j);
+      if (lk.codim() > 0)
+        reference[Key{lk.subEntity(), lk.codim(), lk.index()}] = uniformCoeffs[j];
+    }
+    std::size_t comparisons = 0;
+    for (std::size_t j = 0; j < variable.size(); ++j) {
+      const auto& lk = variable.localCoefficients().localKey(j);
+      if (lk.codim() == 0)
+        continue;
+      ++comparisons;
+      const double expected = reference.at(Key{lk.subEntity(), lk.codim(), lk.index()});
+      t.check(variableCoeffs[j] == expected)
+        << "p=" << p << " dof " << j << " (" << lk << "): " << variableCoeffs[j] << " != " << expected;
+    }
+    t.check(comparisons == reference.size(), "all edge and face coefficients compared");
+  }
+  testSuite.subTest(t);
+}
+
+
 // Copies, moved, and reoriented elements interpolate like newly constructed ones, also
 // after the original element is destroyed
 template<class LFE>
@@ -2004,6 +2045,11 @@ int main (int argc, char** argv)
   testSharedCoefficients<HexH1>(testSuite, 4, 1, "hexahedron H1");
   testSharedCoefficients<Prism>(testSuite, 5, 1, "prism L2");
   testSharedCoefficients<PrismH1>(testSuite, 5, 1, "prism H1");
+  testVariableOrderSharedCoefficients<QuadH1>(testSuite, 5, "quadrilateral H1");
+  testVariableOrderSharedCoefficients<Tri>(testSuite, 5, "triangle L2");
+  testVariableOrderSharedCoefficients<TetH1>(testSuite, 4, "tetrahedron H1");
+  testVariableOrderSharedCoefficients<Hex>(testSuite, 3, "hexahedron L2");
+  testVariableOrderSharedCoefficients<Prism>(testSuite, 4, "prism L2");
 
   testInterpolationCopies<Quad>(testSuite, 3, "quadrilateral L2");
   testInterpolationCopies<TetH1>(testSuite, 4, "tetrahedron H1");
@@ -2053,6 +2099,7 @@ int main (int argc, char** argv)
   testSharedCoefficients<TetS>(testSuite, 5, 1, "tetrahedron sampling");
   testSharedCoefficients<HexS>(testSuite, 4, 1, "hexahedron sampling");
   testSharedCoefficients<PrismS>(testSuite, 5, 1, "prism sampling");
+  testVariableOrderSharedCoefficients<TetS>(testSuite, 4, "tetrahedron sampling");
   testInterpolationCopies<TriS>(testSuite, 4, "triangle sampling");
   testInterpolationCopies<HexS>(testSuite, 2, "hexahedron sampling");
   testPolynomialReproduction<QuadS>(testSuite, 6);

@@ -399,8 +399,9 @@ namespace Impl {
    *
    * The L2 projection is a variant of this scheme that is cheaper to set up.
    *
-   * The projection on an edge or face only depends on the trace of `f` on it. The
-   * quadrature points are placed with respect to the global orientation of the
+   * The projection on an edge or face only depends on the trace of `f` on it and on the
+   * orders of the sub-entity: the quadrature order is twice the maximal order of the
+   * sub-entity, independently of the orders of the element. The quadrature points are placed with respect to the global orientation of the
    * sub-entity, so neighboring elements compute identical coefficients for shared
    * sub-entities. The projections use the measure of the reference element of the
    * sub-entity, which is exact for affine element geometries.
@@ -520,11 +521,14 @@ namespace Impl {
       const ProjectionData* pd = slots_[e].load(std::memory_order_acquire);
       if (!pd) {
         const auto& entity = localBasis_.data().entities[e];
-        // the sample points do not depend on a quadrature order
-        const int quadratureOrder = projection == LobattoProjection::Sampling ? 0 : 2*int(localBasis_.data().maxOrder);
-        LobattoProjectionKey key{projection, entity.type, {}, quadratureOrder};
+        LobattoProjectionKey key{projection, entity.type, {}, 0};
         for (int k = 0; k < entity.dim; ++k)
           key.orders[k] = entity.order[k];
+        // The quadrature order depends on the sub-entity only, so that neighbors of different
+        // orders compute identical coefficients on a shared sub-entity. The sample points do
+        // not depend on a quadrature order.
+        if (projection != LobattoProjection::Sampling)
+          key.quadratureOrder = 2*int(*std::max_element(key.orders.begin(), key.orders.end()));
         pd = LobattoProjectionCache<D,R>::get(key, [&] { return compute(key); }).get();
         slots_[e].store(pd, std::memory_order_release);
       }
