@@ -23,6 +23,7 @@
 
 #include <dune/localfunctions/common/faceorientations.hh>
 #include <dune/localfunctions/common/localbasis.hh>
+#include <dune/localfunctions/lobatto/cachekeys.hh>
 #include <dune/localfunctions/lobatto/cubekernel.hh>
 #include <dune/localfunctions/lobatto/orientation.hh>
 #include <dune/localfunctions/lobatto/prismkernel.hh>
@@ -126,6 +127,33 @@ namespace Impl {
     {
       lobattoEntityVertices(*data_, orientations, vertices_);
       kernel_.update(*data_, vertices_);
+      variantKey_ = {data_.get(), lobattoPackedOrientation(*data_, orientations)};
+    }
+
+    /**
+     * \brief Identity of the oriented shape functions, for caching their evaluations
+     *
+     * Bases with equal keys have equal shape functions (up to rounding), see \ref LobattoVariantKey.
+     */
+    const LobattoVariantKey& variantKey () const
+    {
+      return variantKey_;
+    }
+
+    /**
+     * \brief Identity of the shape functions of the sub-entity `data().entities[e]`
+     *
+     * Sub-entities with equal keys have equal shape functions (up to rounding), also in bases
+     * with different orders on the other sub-entities, see \ref LobattoEntityKey. The shape
+     * functions of the sub-entity are those with the indices `data().entities[e].functionIndices()`.
+     */
+    LobattoEntityKey entityKey (std::size_t e) const
+    {
+      const auto& entity = data_->entities[e];
+      LobattoEntityKey key{id, entity.codim, entity.index, entity.order, {}};
+      if (!lobattoOrientationInvariant(entity))
+        key.vertices = vertices_[e];
+      return key;
     }
 
     //! Number of shape functions
@@ -175,6 +203,36 @@ namespace Impl {
       evaluate<d>(x, [&](unsigned int i, const auto& jet) {
         visit(i - interior.offset, jet);
       }, mask);
+    }
+
+    /**
+     * \brief Evaluate the shape functions of the sub-entity `data().entities[e]`
+     *
+     * `out[j]` is the value of the shape function `data().entities[e].offset + j`.
+     */
+    void evaluateEntityFunction (std::size_t e, const typename Traits::DomainType& x,
+                                 std::vector<typename Traits::RangeType>& out) const
+    {
+      const auto& entity = data_->entities[e];
+      out.resize(entity.size);
+      evaluate<0>(x, [&](unsigned int i, const auto& jet) { out[i - entity.offset] = jet.v; },
+                  std::uint32_t(1) << e);
+    }
+
+    /**
+     * \brief Evaluate the Jacobians of the shape functions of the sub-entity `data().entities[e]`
+     *
+     * `out[j]` is the Jacobian of the shape function `data().entities[e].offset + j`.
+     */
+    void evaluateEntityJacobian (std::size_t e, const typename Traits::DomainType& x,
+                                 std::vector<typename Traits::JacobianType>& out) const
+    {
+      const auto& entity = data_->entities[e];
+      out.resize(entity.size);
+      evaluate<1>(x, [&](unsigned int i, const auto& jet) {
+        for (int k = 0; k < dim; ++k)
+          out[i - entity.offset][0][k] = jet.g[k];
+      }, std::uint32_t(1) << e);
     }
 
     //! Evaluate the Jacobians of all shape functions
@@ -244,6 +302,7 @@ namespace Impl {
     std::shared_ptr<const Data> data_;
     typename Kernel::Vertices vertices_{};
     Kernel kernel_;
+    LobattoVariantKey variantKey_;
   };
 
 }} // end namespace Dune::Impl

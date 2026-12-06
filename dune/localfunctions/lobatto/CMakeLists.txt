@@ -3,6 +3,7 @@
 
 install(FILES
   cache.hh
+  cachekeys.hh
   cubekernel.hh
   jet.hh
   localbasis.hh

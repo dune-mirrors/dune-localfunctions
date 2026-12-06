@@ -155,6 +155,19 @@ namespace Impl {
       return Impl::lobattoInterpolationPoints<typename Traits::LocalBasisType::Traits::DomainFieldType>(basis_);
     }
 
+    /**
+     * \brief Identity of the oriented shape functions, for caching their evaluations
+     *
+     * Elements with equal keys have equal shape functions (up to rounding). The key depends on
+     * the orders and on the orientation of the edges and faces whose shape functions change with
+     * it, see \ref LobattoVariantKey. The shape functions of single sub-entities are identified
+     * by `localBasis().entityKey(e)`.
+     */
+    const Impl::LobattoVariantKey& variantKey () const
+    {
+      return basis_.variantKey();
+    }
+
     //! The number of shape functions
     std::size_t size () const
     {

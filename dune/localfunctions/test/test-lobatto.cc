@@ -12,6 +12,8 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
+#include <unordered_set>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -1336,6 +1338,119 @@ void testShapeDataCache (TestSuite& testSuite)
   testSuite.subTest(t);
 }
 
+// Values and Jacobians of some shape functions at the points of a quadrature rule
+struct LobattoSamples
+{
+  std::vector<double> values;
+  std::vector<double> jacobians;
+};
+
+double maxDifference (const LobattoSamples& a, const LobattoSamples& b)
+{
+  if (a.values.size() != b.values.size() || a.jacobians.size() != b.jacobians.size())
+    return std::numeric_limits<double>::infinity();
+  double d = 0;
+  for (std::size_t i = 0; i < a.values.size(); ++i)
+    d = std::max(d, std::abs(a.values[i] - b.values[i]));
+  for (std::size_t i = 0; i < a.jacobians.size(); ++i)
+    d = std::max(d, std::abs(a.jacobians[i] - b.jacobians[i]));
+  return d;
+}
+
+// Check that equal variant and entity keys imply equal shape functions, that the entity
+// evaluation matches the full evaluation, and that entity keys differing only in the vertices
+// give different shape functions (the normalization of invariant entities is not too coarse)
+template<class LFE>
+void testCacheKeys (TestSuite& testSuite, unsigned int maxOrder, int stride)
+{
+  constexpr int dim = LFE::Traits::LocalBasisType::Traits::dimDomain;
+  const GeometryType type = LFE::type();
+  const auto& rule = QuadratureRules<double,dim>::rule(type, 4);
+  const int nVertices = referenceElement<double,dim>(type).size(dim);
+  TestSuite t("cache keys " + shapeName(type));
+  constexpr double tol = 1e-12;
+
+  using EntityKey = Dune::Impl::LobattoEntityKey;
+  using VariantKey = Dune::Impl::LobattoVariantKey;
+  std::map<EntityKey, LobattoSamples> entityReference;
+  std::map<VariantKey, LobattoSamples> variantReference;
+
+  for (unsigned int p = 1; p <= maxOrder; ++p) {
+    std::unordered_set<VariantKey> uniformVariants;
+    std::array<unsigned int,dim> codimOrders;
+    codimOrders.fill(p);
+    codimOrders[0] = p + 2;
+    for (bool variable : {false, true}) {
+      for (const auto& ids : permutations(nVertices, stride)) {
+        const auto orientations = orientationsFromIds<dim>(type, ids);
+        const LFE fe = variable ? LFE(LobattoOrders<dim>(codimOrders), orientations) : LFE(p, orientations);
+        const auto& basis = fe.localBasis();
+        if (!variable)
+          uniformVariants.insert(fe.variantKey());
+
+        std::vector<FieldVector<double,1>> values, entityValues;
+        std::vector<FieldMatrix<double,1,dim>> jacobians, entityJacobians;
+        LobattoSamples full;
+        std::vector<LobattoSamples> entities(basis.data().entities.size());
+        for (const auto& qp : rule) {
+          basis.evaluateFunction(qp.position(), values);
+          basis.evaluateJacobian(qp.position(), jacobians);
+          for (std::size_t i = 0; i < values.size(); ++i) {
+            full.values.push_back(values[i][0]);
+            for (int k = 0; k < dim; ++k)
+              full.jacobians.push_back(jacobians[i][0][k]);
+          }
+          for (std::size_t e = 0; e < entities.size(); ++e) {
+            const auto& entity = basis.data().entities[e];
+            basis.evaluateEntityFunction(e, qp.position(), entityValues);
+            basis.evaluateEntityJacobian(e, qp.position(), entityJacobians);
+            t.require(entityValues.size() == entity.size && entityJacobians.size() == entity.size, "entity size");
+            for (unsigned int j = 0; j < entity.size; ++j) {
+              t.check(entityValues[j] == values[entity.offset + j], "entity value equals full evaluation");
+              entities[e].values.push_back(entityValues[j][0]);
+              for (int k = 0; k < dim; ++k) {
+                t.check(entityJacobians[j][0][k] == jacobians[entity.offset + j][0][k], "entity Jacobian equals full evaluation");
+                entities[e].jacobians.push_back(entityJacobians[j][0][k]);
+              }
+            }
+          }
+        }
+
+        auto [it, inserted] = variantReference.try_emplace(fe.variantKey(), full);
+        if (!inserted)
+          t.check(maxDifference(it->second, full) <= tol) << "p=" << p << ": equal variant keys, different shape functions";
+        for (std::size_t e = 0; e < entities.size(); ++e) {
+          auto [eit, einserted] = entityReference.try_emplace(basis.entityKey(e), entities[e]);
+          if (!einserted)
+            t.check(maxDifference(eit->second, entities[e]) <= tol)
+              << "p=" << p << " entity " << e << ": equal entity keys, different shape functions";
+        }
+      }
+    }
+    if (p <= 2)
+      t.check(uniformVariants.size() == 1) << "p=" << p << ": " << uniformVariants.size() << " variants, expected 1";
+  }
+
+  // entity keys that differ only in the vertices
+  std::size_t comparisons = 0;
+  for (auto it = entityReference.begin(); it != entityReference.end(); ++it) {
+    for (auto it2 = std::next(it); it2 != entityReference.end(); ++it2) {
+      const auto& a = it->first;
+      const auto& b = it2->first;
+      if (a.codim != b.codim || a.index != b.index || a.order != b.order)
+        break;
+      ++comparisons;
+      t.check(maxDifference(it->second, it2->second) > 1e-8)
+        << "codim " << int(a.codim) << " sub-entity " << int(a.index) << ": different vertices, equal shape functions";
+    }
+  }
+  if (dim > 1)
+    t.check(maxOrder < 3 || comparisons > 0, "entities with different orientations compared");
+
+  testSuite.subTest(t);
+}
+
+
 void testOrderValidation (TestSuite& testSuite)
 {
   TestSuite t("Lobatto order validation");
@@ -1955,6 +2070,12 @@ int main (int argc, char** argv)
 
   testProjectionCache(testSuite);
   testShapeDataCache(testSuite);
+  testCacheKeys<LobattoCubeLocalFiniteElement<double,double,1>>(testSuite, 5, 1);
+  testCacheKeys<LobattoCubeLocalFiniteElement<double,double,2>>(testSuite, 5, 1);
+  testCacheKeys<LobattoSimplexLocalFiniteElement<double,double,2>>(testSuite, 6, 1);
+  testCacheKeys<LobattoSimplexLocalFiniteElement<double,double,3>>(testSuite, 5, 1);
+  testCacheKeys<LobattoCubeLocalFiniteElement<double,double,3>>(testSuite, 4, 997);
+  testCacheKeys<LobattoPrismLocalFiniteElement<double,double>>(testSuite, 4, 23);
   testOrderValidation(testSuite);
   testModeOrdering(testSuite);
 
