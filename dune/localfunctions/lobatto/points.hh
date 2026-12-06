@@ -29,8 +29,9 @@ namespace Dune {
    * \brief The `p+1` Gauss-Lobatto points on `[0,1]`, sorted increasingly
    *
    * The points are the end points `0` and `1` and the `p-1` roots of `P_p'(2y-1)`, the
-   * derivative of the Legendre polynomial of degree `p`. These are the interior
-   * stationary points of the Lobatto function `l_{p+1}` and the interior zeros of `l_{p+2}`.
+   * derivative of the Legendre polynomial of degree `p`. These are the interior zeros of
+   * the Lobatto function `l_{p+1}(y) = y (1-y) phi_{p-1}(2y-1)`, see \ref LobattoPolynomials,
+   * since `phi_{p-1}` is proportional to `P_{p-1}^{(1,1)}` and to `P_p'`.
    * The end points are exact, and the points are symmetric: `y_{p-k}` is `1 - y_k` rounded
    * in `R` for `k < p/2`, and `y_{p/2} = 1/2` for even `p`.
    *

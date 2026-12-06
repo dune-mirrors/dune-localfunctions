@@ -397,7 +397,9 @@ namespace Impl {
    *   (simplices) of uniform order, this is the polynomial of nodal interpolation at
    *   the Gauss-Lobatto tensor grid and at the simplex point set, respectively.
    *
-   * The L2 projection is a variant of this scheme that is cheaper to set up.
+   * The L2 projection is cheaper to set up than the H1 projection, since it needs no second
+   * derivatives and no boundary terms, but it is a different operator: on each sub-entity
+   * it is the best approximation of the residual in the L2 norm, not in the H1 seminorm.
    *
    * The projection on an edge or face only depends on the trace of `f` on it and on the
    * orders of the sub-entity: the quadrature order is twice the maximal order of the
